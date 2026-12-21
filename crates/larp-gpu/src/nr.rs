@@ -187,8 +187,11 @@ fn find_dll_dir(
 }
 
 fn probed_builds(s: &Settings) -> Vec<&str> {
-    let blackwell = crate::host::host().is_some_and(crate::host::Host::is_nvidia_blackwell)
-        || matches!(crate::mfg::arch(), crate::mfg::Arch::Blackwell);
+    // Do not initialize the host device here: `ngx_dir` also runs from the
+    // Streamline startup thread, before the host exists (#395). `mfg::arch`
+    // reads DXGI without creating the host device.
+    let blackwell = matches!(crate::mfg::arch(), crate::mfg::Arch::Blackwell)
+        || crate::host::host_if_initialized().is_some_and(crate::host::Host::is_nvidia_blackwell);
     build_folders(&s.build, s.build_named, blackwell)
 }
 
