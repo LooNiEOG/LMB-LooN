@@ -3733,7 +3733,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             .flatten();
         let mut rr_decode_why: Option<&'static str> = None;
         let mut raw_hit_recorded = false;
-        let sharpened = crate::sharpen::prepare(list, out, upscale, ctx.flags & FFX_HDR != 0, !crate::nr::on());
+        let sharpened = crate::sharpen::prepare(list, out, upscale, ctx.flags & FFX_HDR != 0, true);
         let evaluated = sharpened.evaluate(list, |ngx_out| evaluate_with_sr_fallback(try_rr, |rr| {
             let wanted_preset = current_preset(ngx, rr);
             let (feature, old, recreate) = {
@@ -4077,24 +4077,6 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 note_reset_done(reset_req);
             }
             code = FFX_OK;
-            if crate::nr::on() {
-                crate::nr::record(
-                    list,
-                    state,
-                    ngx,
-                    &crate::nr::Frame {
-                        output: out,
-                        depth,
-                        vectors,
-                        render,
-                        upscale,
-                        vectors_scale: scale,
-                        jitter,
-                        reset,
-                        depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
-                    },
-                );
-            }
             crate::sharpen::record(list, state, sharpened);
             if crate::mv_flicker::enabled() {
                 // SAFETY: `out` is the host texture of the title's output, live through this call.

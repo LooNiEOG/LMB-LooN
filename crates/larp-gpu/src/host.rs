@@ -23969,6 +23969,11 @@ impl Host {
             copy.reset();
             copy.mark_work();
             let list = &copy.list;
+            // DLSS 5 neural rendering at the present, on the title's finished
+            // HDR10/SDR picture, before frame generation and presentation.
+            let nr_enhanced = crate::nrpresent::present(self, copy, shown, [width, height], format, slot.unwrap_or(3));
+            let shown = nr_enhanced.as_deref().unwrap_or(shown);
+            let texture = &shown.texture;
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");

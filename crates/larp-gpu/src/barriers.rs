@@ -887,6 +887,30 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     ]
 }
 
+/// The two barriers around a compute write to `texture`'s first subresource,
+/// from `LAYOUT_COMMON` to `LAYOUT_UNORDERED_ACCESS` and back.
+pub(crate) fn around_uav(texture: &ID3D12Resource) -> [Texture; 2] {
+    let resource = texture.as_raw();
+    [
+        Texture {
+            sync: [SYNC_ALL, SYNC_ALL_SHADING],
+            access: [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
+            resource,
+            sub: [0; 6],
+            flags: 0,
+        },
+        Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON],
+            resource,
+            sub: [0; 6],
+            flags: 0,
+        },
+    ]
+}
+
 /// Diagnostics (the pass recorder's and the capture's copies inside a
 /// title list): the two barriers around a copy out of the first
 /// subresource of title texture `texture` where a command of the title's

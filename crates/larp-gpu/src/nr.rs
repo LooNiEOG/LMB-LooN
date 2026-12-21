@@ -262,11 +262,14 @@ fn give_up(why: String) {
 static FEATURE: AtomicU32 = AtomicU32::new(0);
 static RUNS: AtomicU64 = AtomicU64::new(0);
 
-struct Feature {
-    handle: usize,
-    params: usize,
-    output: [u32; 2],
+pub(crate) struct Feature {
+    pub(crate) handle: usize,
+    pub(crate) params: usize,
+    pub(crate) output: [u32; 2],
 }
+
+// SAFETY: handle and params are NGX's, only used under `crate::dlss::lock`.
+unsafe impl Send for Feature {}
 
 impl Drop for Feature {
     fn drop(&mut self) {
@@ -350,6 +353,39 @@ fn capability_block_reason(caps: Capabilities, explicit_feature: bool) -> Option
     None
 }
 
+/// Tuning for the present-stage NR path (same env/live values as the upscaler path).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PresentTuning {
+    pub(crate) preset: u32,
+    pub(crate) style: u32,
+    pub(crate) intensity: f32,
+    pub(crate) local_structure: f32,
+    pub(crate) local_tone: f32,
+    pub(crate) skin_structure: f32,
+    pub(crate) auto_mask: bool,
+}
+
+pub(crate) fn present_tuning() -> Option<PresentTuning> {
+    let s = settings()?;
+    let auto_mask = live(5, if s.auto_mask { 1.0 } else { 0.0 }) >= 0.5;
+    Some(PresentTuning {
+        preset: s.preset,
+        style: live(4, s.model as f32).round().clamp(0.0, 2.0) as u32,
+        intensity: live(0, s.intensity).clamp(0.0, 1.0),
+        local_structure: live(1, s.structure).clamp(0.0, 1.0),
+        local_tone: live(2, s.tone).clamp(0.0, 1.0),
+        skin_structure: live(3, s.skin).clamp(0.0, 1.0),
+        auto_mask,
+    })
+}
+
+/// Creates the NGX feature for the present-stage path using the same capability
+/// checks and parameter map as the upscaler path.
+pub(crate) fn make_present_feature(ngx: &Ngx, raw: *mut c_void, output: [u32; 2]) -> Option<Feature> {
+    let s = settings()?;
+    make(ngx, s, raw, output)
+}
+
 fn make(ngx: &Ngx, s: &Settings, list: *mut c_void, output: [u32; 2]) -> Option<Feature> {
     let caps = query_capabilities(ngx);
     if let Some(reason) = capability_block_reason(caps, s.feature.is_some()) {
@@ -373,7 +409,34 @@ fn make(ngx: &Ngx, s: &Settings, list: *mut c_void, output: [u32; 2]) -> Option<
         map.set_u32(c"Height", output[1]);
         map.set_u32(c"DLSSNR.Width", output[0]);
         map.set_u32(c"DLSSNR.Height", output[1]);
-        map.set_i32(c"DLSSNR.Hint.Render.Preset", s.preset as i32);
+        let tuning = present_tuning().unwrap_or(PresentTuning {
+            preset: s.preset,
+            style: s.model.clamp(0, 2) as u32,
+            intensity: s.intensity,
+            local_structure: s.structure,
+            local_tone: s.tone,
+            skin_structure: s.skin,
+            auto_mask: s.auto_mask,
+        });
+        map.set_u32(c"DLSSNR.Enabled", 1);
+        map.set_u32(c"DLSSNR.Hint.Render.Preset", tuning.preset);
+        map.set_f32(c"DLSSNR.Intensity", tuning.intensity);
+        map.set_f32(c"DLSSNR.LocalToneStrength", tuning.local_tone);
+        map.set_f32(c"DLSSNR.LocalStructureStrength", tuning.local_structure);
+        map.set_f32(c"DLSSNR.SkinStructureStrength", tuning.skin_structure);
+        map.set_u32(c"DLSSNR.Style", tuning.style);
+        map.set_u32(c"DLSSNR.UseAutoMask", u32::from(tuning.auto_mask));
+        map.set_u32(c"DLSSNR.UICorrection", 1);
+        for name in [c"DLSSNR.ControlMask", c"DLSSNR.UI", c"DLSSNR.UIAlpha", c"DLSSNR.Backbuffer"] {
+            map.set_resource(name, std::ptr::null_mut());
+        }
+        for name in [
+            c"DLSSNR.UISubrectBaseX", c"DLSSNR.UISubrectBaseY", c"DLSSNR.UISubrectWidth", c"DLSSNR.UISubrectHeight",
+            c"DLSSNR.UIAlphaSubrectBaseX", c"DLSSNR.UIAlphaSubrectBaseY", c"DLSSNR.UIAlphaSubrectWidth", c"DLSSNR.UIAlphaSubrectHeight",
+            c"DLSSNR.BackbufferSubrectBaseX", c"DLSSNR.BackbufferSubrectBaseY", c"DLSSNR.BackbufferSubrectWidth", c"DLSSNR.BackbufferSubrectHeight",
+        ] {
+            map.set_u32(name, 0);
+        }
         map.set_i32(c"FreeMemOnReleaseFeature", 1);
         let mut handle = std::ptr::null_mut();
         // SAFETY: open host list, valid parameter map, and out pointer under NGX lock.

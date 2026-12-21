@@ -23,6 +23,7 @@ pub mod uma_harvest;
 pub mod framewaits;
 pub mod framewarp;
 pub mod nr;
+mod nrpresent;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;

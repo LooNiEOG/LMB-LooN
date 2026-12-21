@@ -1287,6 +1287,40 @@ fn take_watchdog_reset() -> bool {
     WATCHDOG_RESET_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
+/// What the present-stage neural rendering reads of the last submitted frame.
+pub(crate) struct NrInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) render: [u32; 2],
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    pub(crate) serial: u64,
+    pub(crate) hold: Box<dyn std::any::Any + Send>,
+}
+
+/// Non-destructively peeks the most recently submitted depth + motion-vector inputs for
+/// present-stage neural rendering (the frame generator still takes them later).
+pub(crate) fn peek_for_nr(_epoch: u64) -> Option<NrInputs> {
+    let guard = held(&SUBMITTED);
+    let inputs = guard.as_ref()?.as_ref()?;
+    let serial = SUBMITTED_GEN.load(Acquire);
+    Some(NrInputs {
+        depth: inputs.copies.depth.clone(),
+        vectors: inputs.copies.vectors.clone(),
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        reset: inputs.reset,
+        depth_inverted: inputs.depth_inverted,
+        serial,
+        hold: Box::new(inputs.copies.clone()),
+    })
+}
+
+pub(crate) fn release_nr_inputs() {}
+
 /// Non-destructively peeks the most recently submitted depth + motion-vector inputs for
 /// `crate::mv_flicker` without ever consuming `SUBMITTED`.
 pub(crate) fn peek_submitted_for_watchdog() -> Option<crate::mv_flicker::WatchdogInputs> {
@@ -1318,6 +1352,7 @@ fn wants_inputs() -> bool {
     generated_each() != 0
         || ((native_armed() || crate::slfg::live()) && asked() != 0)
         || shared_inputs()
+        || crate::nrpresent::asked()
 }
 
 fn capture_epoch() -> Option<u64> {
