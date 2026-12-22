@@ -51,14 +51,33 @@ pub(super) fn eligible(s: &Settings, caps: CoreCapabilities) -> bool {
         })
 }
 
-// openNR alongside 3x or higher frame generation has a known GPU hang risk,
-// so NR pauses there and resumes at 2x or off.
-fn fg_guard(external: bool, requested_generated: u32, shown: u32) -> Result<(), &'static str> {
-    if external {
+// Above 2x, NR runs only with the verified built-in Ada MFG path, at any
+// multiplier. Upstream documents a GPU hang risk even with queue ordering.
+#[derive(Clone, Copy)]
+struct FgGuard {
+    external: bool,
+    proxy: bool,
+    mfg_enabled: bool,
+    gate_patched: bool,
+    temporal_applied: bool,
+    streamline: bool,
+    requested_generated: u32,
+    shown: u32,
+}
+
+fn fg_guard(e: FgGuard) -> Result<(), &'static str> {
+    // No third-party DLL or alternate runtime is admitted by this route.
+    if e.external || e.proxy {
         return Err("direct NR does not permit external MFG DLLs or winmm proxies");
     }
-    if requested_generated > 1 || shown > 2 {
-        return Err("direct NR permits only DLSS FG off or native 2x");
+    if e.requested_generated <= 1 && e.shown <= 2 {
+        return Ok(());
+    }
+    if !e.mfg_enabled || !e.gate_patched || !e.temporal_applied {
+        return Err("direct NR above 2x requires the built-in Ada MFG gate and temporal patches");
+    }
+    if !e.streamline {
+        return Err("direct NR above 2x requires the active DLSS Streamline swap chain");
     }
     Ok(())
 }
@@ -70,11 +89,16 @@ pub(super) fn guard(host: &crate::host::Host) -> Result<(), &'static str> {
     if !host.nvidia_driver_version().is_some_and(|v| v >= 61088) {
         return Err(UPDATE);
     }
-    fg_guard(
-        crate::mfg::external_loaded() || crate::mfg::winmm_proxy_loaded(),
-        crate::dlssfg::asked_of_dlss(),
-        crate::slfg::shown_per_frame(),
-    )
+    fg_guard(FgGuard {
+        external: crate::mfg::external_loaded(),
+        proxy: crate::mfg::winmm_proxy_loaded(),
+        mfg_enabled: crate::mfg::enabled(),
+        gate_patched: crate::mfg::gate_patched(),
+        temporal_applied: crate::mfg::ada_temporal_test_applied(),
+        streamline: crate::slfg::live() && crate::dlssfg::dlss_generator_selected(),
+        requested_generated: crate::dlssfg::asked_of_dlss(),
+        shown: crate::slfg::shown_per_frame(),
+    })
 }
 
 fn drive_letter(path: &Path) -> Option<u8> {
@@ -419,13 +443,41 @@ pub(super) fn session(ngx: &Ngx, host: &crate::host::Host) -> Result<&'static Se
 
 #[cfg(test)]
 mod tests {
-    use super::*;#[test]
-    fn only_off_and_2x_are_admitted() {
-        assert!(fg_guard(false, 0, 1).is_ok());
-        assert!(fg_guard(false, 1, 2).is_ok());
-        assert!(fg_guard(false, 2, 1).is_err());
-        assert!(fg_guard(false, 1, 3).is_err());
-        assert!(fg_guard(true, 0, 1).is_err());
+    use super::*;
+
+    fn native_fg() -> FgGuard {
+        FgGuard {
+            external: false,
+            proxy: false,
+            mfg_enabled: false,
+            gate_patched: false,
+            temporal_applied: false,
+            streamline: true,
+            requested_generated: 1,
+            shown: 2,
+        }
+    }
+
+    #[test]
+    fn off_and_2x_need_no_mfg_patches() {
+        let e = native_fg();
+        assert!(fg_guard(e).is_ok());
+        assert!(fg_guard(FgGuard { requested_generated: 0, shown: 1, ..e }).is_ok());
+        assert!(fg_guard(FgGuard { external: true, ..e }).is_err());
+        assert!(fg_guard(FgGuard { proxy: true, ..e }).is_err());
+    }
+
+    #[test]
+    fn every_multiplier_needs_verified_patches() {
+        let e = FgGuard { mfg_enabled: true, gate_patched: true, temporal_applied: true, ..native_fg() };
+        for generated in 2..=5 {
+            let at = FgGuard { requested_generated: generated, shown: generated + 1, ..e };
+            assert!(fg_guard(at).is_ok());
+            assert!(fg_guard(FgGuard { mfg_enabled: false, ..at }).is_err());
+            assert!(fg_guard(FgGuard { gate_patched: false, ..at }).is_err());
+            assert!(fg_guard(FgGuard { temporal_applied: false, ..at }).is_err());
+            assert!(fg_guard(FgGuard { streamline: false, ..at }).is_err());
+        }
     }
 
     #[test]
