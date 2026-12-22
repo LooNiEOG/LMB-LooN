@@ -715,6 +715,7 @@ pub(crate) fn prepare_ada_provider(search_dirs: &[PathBuf], verify: bool) {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let mut verified_local = None;
     let _ = PROVIDERS.get_or_init(|| {
         let mut loaded_libs = Vec::new();
         for path in discover_ada_provider_paths(search_dirs, Some(&program_data)) {
@@ -731,6 +732,13 @@ pub(crate) fn prepare_ada_provider(search_dirs: &[PathBuf], verify: bool) {
             match loaded {
                 Ok(library) => {
                     let version = mfg::loaded_module_version(library.0);
+                    if verify && !is_ota && mfg::ada_temporal_test_requested()
+                        && std::env::current_exe().ok()
+                            .and_then(|exe| exe.parent().map(|dir| dir.join("streamline").join("nvngx_dlssg.dll")))
+                            .is_some_and(|bundled| same_path(&path, &bundled))
+                    {
+                        verified_local = Some(library.0 as usize);
+                    }
                     loaded_libs.push((library, is_ota, version));
                 }
                 Err(why) => tracing::warn!(provider = %path.display(), %why, "Streamline: could not preload DLSS-G for Ada unlock"),
@@ -738,7 +746,11 @@ pub(crate) fn prepare_ada_provider(search_dirs: &[PathBuf], verify: bool) {
         }
         mfg::retain_newest_ota_providers(loaded_libs)
     });
-    mfg::try_unlock_loaded_providers();
+    mfg::unlock_preloaded(verified_local);
+    if mfg::ada_temporal_test_requested() && !mfg::ada_temporal_test_applied() {
+        tracing::warn!(verified_local = verified_local.is_some(),
+            "MFG: temporal adjustment unavailable, keeping stock MFG");
+    }
 }
 
 fn requirements(sl: &Sl, feature: u32) -> String {
