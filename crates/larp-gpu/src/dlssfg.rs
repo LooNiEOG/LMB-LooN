@@ -1145,8 +1145,10 @@ fn shared_inputs() -> bool {
     crate::xefg::presents() || framewarp::wanted() || crate::mv_flicker::enabled()
 }
 
-fn keep_inputs(boundary: bool, active: bool, shared: bool, requested: u32) -> bool {
-    active || shared || (!boundary && requested != 0)
+fn keep_inputs(boundary: bool, active: bool, shared: bool, requested: u32, nr: bool) -> bool {
+    // With FG off, present_frame runs idle cleanup before present_plain
+    // can read NR's guides. A resize or generator change still invalidates them.
+    active || shared || (!boundary && (requested != 0 || nr))
 }
 
 /// Invalidates in-flight/pending input capture across an FG toggle-off,
@@ -1157,7 +1159,7 @@ pub(crate) fn invalidate_inputs(boundary: bool) {
     let mut pending = held(&PENDING);
     let active = generated_each() != 0 || native_armed();
     let requested = asked();
-    if keep_inputs(boundary, active, shared_inputs(), requested) {
+    if keep_inputs(boundary, active, shared_inputs(), requested, crate::nrpresent::asked()) {
         return;
     }
     if !CAPTURE_DIRTY.swap(false, Acquire) && !boundary {
@@ -1166,7 +1168,11 @@ pub(crate) fn invalidate_inputs(boundary: bool) {
     INPUT_EPOCH.fetch_add(1, Release);
     let old = std::mem::take(&mut *pending);
     PENDING_ANY.store(false, Relaxed);
-    let submitted = held(&SUBMITTED).take();
+    let submitted = {
+        let mut slot = held(&SUBMITTED);
+        NR_RESET_AT.store(SUBMITTED_GEN.load(Relaxed).wrapping_add(1), Relaxed);
+        slot.take()
+    };
     held(&SL_EARLIER).take();
     WATCHDOG_RESET_PENDING.store(true, Release);
     TRIM.store(true, Release);
@@ -1208,7 +1214,8 @@ fn trim_copies<T: Send + 'static>(
 /// Lazily trims idle `COPIES` textures (retiring them cleanly off-lock via
 /// `host::retire`) whenever FG stays off and no shared consumer wants inputs.
 pub(crate) fn clean_idle_inputs() {
-    if generated_each() != 0 || native_armed() || shared_inputs() || asked() != 0 {
+    let active = generated_each() != 0 || native_armed();
+    if keep_inputs(false, active, shared_inputs(), asked(), crate::nrpresent::asked()) {
         return;
     }
     if CAPTURE_DIRTY.load(Acquire) {
@@ -1287,6 +1294,17 @@ fn take_watchdog_reset() -> bool {
     WATCHDOG_RESET_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
+// Under SUBMITTED, remember the original cut before carry_reset merges
+// older FG resets. A peek must leave FG and watchdog reset state untouched.
+static NR_RESET_AT: AtomicU64 = AtomicU64::new(1);
+
+fn nr_history(previous: u64, serial: u64, reset_at: u64) -> Option<bool> {
+    if serial == 0 || serial == previous {
+        return None;
+    }
+    Some(previous == 0 || serial != previous.wrapping_add(1) || serial == reset_at)
+}
+
 /// What the present-stage neural rendering reads of the last submitted frame.
 pub(crate) struct NrInputs {
     pub(crate) depth: ID3D12Resource,
@@ -1302,17 +1320,18 @@ pub(crate) struct NrInputs {
 
 /// Non-destructively peeks the most recently submitted depth + motion-vector inputs for
 /// present-stage neural rendering (the frame generator still takes them later).
-pub(crate) fn peek_for_nr(_epoch: u64) -> Option<NrInputs> {
+pub(crate) fn peek_for_nr(last_evaluated: u64) -> Option<NrInputs> {
     let guard = held(&SUBMITTED);
     let inputs = guard.as_ref()?.as_ref()?;
     let serial = SUBMITTED_GEN.load(Acquire);
+    let reset = nr_history(last_evaluated, serial, NR_RESET_AT.load(Relaxed))?;
     Some(NrInputs {
         depth: inputs.copies.depth.clone(),
         vectors: inputs.copies.vectors.clone(),
         render: inputs.render,
         vectors_size: inputs.vectors_size,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset,
+        reset,
         depth_inverted: inputs.depth_inverted,
         serial,
         hold: Box::new(inputs.copies.clone()),
@@ -1624,6 +1643,9 @@ pub(crate) fn submitted(lists: &[This]) {
             let incoming_reset = inputs.as_ref().map_or(true, |i| i.reset);
             note_watchdog_submitted_reset(incoming_reset);
             let mut submitted = held(&SUBMITTED);
+            if incoming_reset {
+                NR_RESET_AT.store(SUBMITTED_GEN.load(Relaxed).wrapping_add(1), Relaxed);
+            }
             // A dispatch (or miss) no present took: its reset still counts.
             carry_reset(submitted.as_mut(), &mut inputs, |i| &mut i.reset);
             *submitted = Some(inputs);
@@ -1691,6 +1713,41 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 1), Some("discarded recording"));
     assert_eq!(take_pending(&mut pending, 1), None);
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
+}
+
+#[cfg(test)]
+#[test]
+fn nr_guides_survive_idle_cleanup_but_respect_boundaries() {
+    for boundary in [false, true] {
+        for active in [false, true] {
+            for shared in [false, true] {
+                for requested in 0..=5 {
+                    let prior = active || shared || (!boundary && requested != 0);
+                    assert_eq!(keep_inputs(boundary, active, shared, requested, false), prior);
+                    assert_eq!(keep_inputs(boundary, active, shared, requested, true), prior || !boundary);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nr_guides_reset_once_without_consuming_fg_history() {
+    assert_eq!(nr_history(0, 0, 0), None);
+    assert_eq!(nr_history(0, 8, 0), Some(true));
+    assert_eq!(nr_history(8, 8, 8), None);
+    assert_eq!(nr_history(8, 9, 9), Some(true));
+    assert_eq!(nr_history(9, 11, 10), Some(true)); // missed submission
+    assert_eq!(nr_history(11, 12, 10), Some(false));
+
+    // FG has not taken its reset yet. NR already evaluated that frame.
+    let mut previous = Some(true);
+    let mut next = Some(false);
+    carry_reset(Some(&mut previous), &mut next, |reset| reset);
+    assert_eq!(next, Some(true));
+    assert_eq!(nr_history(9, 10, 9), Some(false));
+    assert_eq!(nr_history(9, 10, 10), Some(true)); // another cut
 }
 
 #[cfg(test)]

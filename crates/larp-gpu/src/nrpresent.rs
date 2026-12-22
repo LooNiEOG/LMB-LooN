@@ -417,10 +417,9 @@ pub(crate) fn present(
         return None;
     }
     let ngx: &'static Ngx = crate::dlss::ngx()?;
-    let inputs = crate::dlssfg::peek_for_nr(0)?;
-    if inputs.serial != 0 && inputs.serial == LAST_SERIAL.load(Relaxed) {
-        return None;
-    }
+    // Only successful evaluations advance this serial. A skipped frame
+    // must break temporal history even when the next guides are valid.
+    let inputs = crate::dlssfg::peek_for_nr(LAST_SERIAL.load(Relaxed))?;
     let tuning = crate::nr::present_tuning()?;
     // SAFETY: live resource.
     let desc = unsafe { shown.texture.GetDesc() };
