@@ -69,6 +69,39 @@ const CAP_TARGET: [u8; 5] = [0xbf, 1, 0, 0, 0];
 
 const MFG_FAMILY_MAJOR: u16 = 310;
 
+#[path = "mfg_temporal.rs"]
+mod temporal;
+
+const ADA_TEST_TIMESTAMP: u32 = 0x6ab6_9977;
+const ADA_TEST_IMAGE_SIZE: u32 = 0x0074_4000;
+const ADA_TEST_VERSION: [u16; 4] = [310, 9, 16, 0];
+
+pub(crate) fn ada_temporal_test_requested() -> bool {
+    temporal::requested()
+}
+
+/// Only published after both built-in checks passed on the same signed local module.
+pub(crate) fn ada_temporal_test_applied() -> bool {
+    temporal::applied()
+}
+
+fn temporal_candidate(verified: Option<usize>, handle: usize, both: bool, version: Option<[u16; 4]>) -> bool {
+    handle != 0 && verified == Some(handle) && both && version == Some(ADA_TEST_VERSION)
+}
+
+#[cfg(test)]
+#[test]
+fn ada_temporal_requires_matching_verified_provider_with_both_gates() {
+    let v = Some(ADA_TEST_VERSION);
+    assert!(temporal_candidate(Some(7), 7, true, v));
+    assert!(!temporal_candidate(None, 7, true, v));
+    assert!(!temporal_candidate(Some(7), 8, true, v));
+    assert!(!temporal_candidate(Some(7), 7, false, v));
+    assert!(!temporal_candidate(Some(7), 7, true, None));
+    assert!(!temporal_candidate(Some(7), 7, true, Some([310, 9, 17, 0])));
+    assert!(!temporal_candidate(Some(0), 0, true, v));
+}
+
 static ARCH: AtomicU8 = AtomicU8::new(ARCH_UNSET);
 static EXTERNAL_LOADED: AtomicBool = AtomicBool::new(false);
 static WINMM_PROXY_LOADED: AtomicBool = AtomicBool::new(false);
@@ -306,6 +339,7 @@ struct ExecSection {
 
 #[derive(Debug, PartialEq, Eq)]
 struct PeLayout {
+    timestamp: u32,
     size_of_image: u32,
     exec_sections: Vec<ExecSection>,
     resources: Option<ExecSection>,
@@ -382,6 +416,7 @@ fn parse_pe_layout(headers: &[u8]) -> Option<PeLayout> {
         }
     }
     Some(PeLayout {
+        timestamp: read_u32_le(headers, file_header + 4)?,
         size_of_image,
         exec_sections,
         resources: image_directory(headers, opt_header, opt_size, size_of_image, 2),
@@ -928,6 +963,12 @@ pub(crate) fn is_dlssg_provider_path(full_path: &str, file_name: &str) -> bool {
 /// `ngx_mfg_gate` check when `enabled() && arch() == Arch::Ada` (never patches on `Blackwell` or
 /// when an external unlocker DLL is loaded).
 pub fn try_unlock_loaded_providers() {
+    unlock_preloaded(None);
+}
+
+/// Only the Streamline preload, before slInit, can supply a verified local handle.
+/// Subsequent refreshes use the upstream unlock logic alone.
+pub(crate) fn unlock_preloaded(verified: Option<usize>) {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
     use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
@@ -959,7 +1000,14 @@ pub fn try_unlock_loaded_providers() {
     let mut verdicts = Vec::new();
     let mut seen_handles = Vec::new();
 
-    static INSPECTED_CACHE: std::sync::Mutex<Vec<(usize, u32, Option<[u16; 4]>, ProviderVerdict)>> =
+    let prepare = |module: HMODULE, version, both| {
+        if temporal_candidate(verified, module as usize, both, version)
+            && let Err(why) = temporal::prepare(module)
+        {
+            tracing::warn!(%why, "MFG: temporal adjustment refused, keeping stock MFG");
+        }
+    };
+    static INSPECTED_CACHE: std::sync::Mutex<Vec<(usize, u32, Option<[u16; 4]>, ProviderVerdict, bool)>> =
         std::sync::Mutex::new(Vec::new());
     let mut cache = INSPECTED_CACHE.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -985,10 +1033,11 @@ pub fn try_unlock_loaded_providers() {
         let image_size = loaded_layout(module as *const u8).map_or(0, |l| l.size_of_image);
         seen_handles.push((handle_key, image_size));
         if image_size != 0
-            && let Some(&(_, _, version, verdict)) = cache
+            && let Some(&(_, _, version, verdict, both)) = cache
                 .iter()
-                .find(|&&(h, sz, _, _)| h == handle_key && sz == image_size)
+                .find(|&&(h, sz, _, _, _)| h == handle_key && sz == image_size)
         {
+            prepare(module, version, both);
             verdicts.push((version, verdict));
             continue;
         }
@@ -1002,10 +1051,12 @@ pub fn try_unlock_loaded_providers() {
             (false, false) => {}
         }
         let version = loaded_module_version(module);
+        let both = ready(&outcome) && ready(&cap_outcome);
+        prepare(module, version, both);
         let verdict = ProviderVerdict::of(&outcome, version);
         verdicts.push((version, verdict));
         if image_size != 0 && cache.len() < 32 {
-            cache.push((handle_key, image_size, version, verdict));
+            cache.push((handle_key, image_size, version, verdict, both));
         }
         match outcome {
             PatchOutcome::Patched { rva, max_gen } => {
@@ -1043,7 +1094,7 @@ pub fn try_unlock_loaded_providers() {
         }
     }
 
-    cache.retain(|&(h, sz, _, _)| seen_handles.contains(&(h, sz)));
+    cache.retain(|&(h, sz, _, _, _)| seen_handles.contains(&(h, sz)));
     drop(cache);
 
     if let Some(summary) = summarize_providers(&verdicts) {
