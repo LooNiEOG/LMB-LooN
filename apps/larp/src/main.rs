@@ -660,6 +660,8 @@ fn main() -> Result<()> {
             let _settings_claim = larp_hle::settings::boot::ReleaseOnDrop;
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if execute {
+                #[cfg(windows)]
+                larp_hle::settings::configure_external_ultrawide(real_exe.as_deref());
                 mods::load_xinput()?;
             }
             #[cfg(windows)]

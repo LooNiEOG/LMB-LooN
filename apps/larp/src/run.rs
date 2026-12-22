@@ -404,6 +404,10 @@ pub fn run(
     larp_hle::settings::inbox::start();
     let series_s = matches!(console, Console::SeriesS);
     let resolved_res = larp_hle::settings::requested_resolution().or_else(|| {
+        if larp_hle::settings::external_ultrawide() {
+            tracing::info!("LARP_EXTERNAL_ULTRAWIDE: external output and HUD selected");
+            return None;
+        }
         let (w, h) = larp_gpu::monitor::chosen_physical_size()?;
         let clamped = resolve_match_monitor(w, h, series_s);
         larp_hle::settings::set_match_monitor_resolution(clamped);

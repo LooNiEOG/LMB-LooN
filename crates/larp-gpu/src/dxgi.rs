@@ -8,6 +8,29 @@ use crate::object::{
     Object, S_OK, Table, This, guid,
 };
 
+/// Recognize the tested VI Ultrawide 0.1.11 build with upscaler route support.
+/// Read only data. An unrelated DXGI proxy must not claim the display.
+#[cfg(windows)]
+pub fn recognized_vi_plugin(path: &std::path::Path) -> bool {
+    use std::io::Read;
+
+    const VI_SHA256: &str = "8b6934bf40a7dd16992c991c2a3b432540df0e20c48d2553ec53a216bfbe36b2";
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_BYTES {
+        return false;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(meta.len() + 1).read_to_end(&mut bytes).is_ok()
+        && bytes.len() as u64 == meta.len()
+        && crate::runtime_truth::sha256_hex(&bytes) == VI_SHA256
+}
+
 /// The DXGI device interfaces, base first (as on PC).
 pub(crate) const DEVICE_IIDS: [Iid; 3] = [
     guid(

@@ -73,6 +73,13 @@ struct Opt {
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
+        self.written_for_output(external_ultrawide)
+    }
+
+    fn written_for_output(&self, external: impl FnOnce() -> bool) -> Option<f64> {
+        if matches!(self.def.target, Target::OutputSize { .. }) && external() {
+            return None;
+        }
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -1340,6 +1347,37 @@ pub fn effective_resolution() -> Option<(u32, u32)> {
     requested_resolution().or_else(match_monitor_resolution)
 }
 
+#[cfg(any(windows, test))]
+fn use_vi_plugin(setting: Option<&str>, known: bool) -> bool {
+    match setting.map(str::trim) {
+        None | Some("" | "auto") => known,
+        Some("1" | "on" | "true") => true,
+        _ => false,
+    }
+}
+
+/// Resolve after launcher settings, before the game or its optional modules start.
+#[cfg(windows)]
+pub fn configure_external_ultrawide(exe: Option<&std::path::Path>) {
+    let setting = std::env::var("LARP_EXTERNAL_ULTRAWIDE").ok();
+    let known = exe.and_then(|p| p.parent())
+        .is_some_and(|dir| larp_gpu::dxgi::recognized_vi_plugin(&dir.join("dxgi.dll")));
+    let selected = use_vi_plugin(setting.as_deref(), known);
+    // SAFETY: Windows supports process environment updates. Nothing is persisted.
+    unsafe {
+        std::env::set_var("LARP_EXTERNAL_ULTRAWIDE", if selected { "1" } else { "0" });
+        if selected && std::env::var_os("LARP_UW_KEEP_UPSCALER_ROUTE").is_none() {
+            std::env::set_var("LARP_UW_KEEP_UPSCALER_ROUTE", "1");
+        }
+    }
+    tracing::info!(known, selected, "LMB_NATIVE_UW");
+}
+
+/// Give the external ultrawide plugin both the output size and HUD.
+pub fn external_ultrawide() -> bool {
+    cfg!(windows) && std::env::var("LARP_EXTERNAL_ULTRAWIDE").as_deref() == Ok("1")
+}
+
 pub fn requested_resolution() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
@@ -1978,7 +2016,7 @@ unsafe fn apply_ours(block: *mut u8, raw: &[boot::RawStamp]) -> Option<(Option<f
         if o.def.key == "lod_scale" && effective.is_none() {
             effective = lod_default();
         }
-        if matches!(o.def.target, Target::OutputSize { .. }) && effective.is_none() {
+        if matches!(o.def.target, Target::OutputSize { .. }) && effective.is_none() && !external_ultrawide() {
             if let Some((w, h)) = match_monitor_resolution() {
                 effective = Some(size(w, h));
             }
@@ -2361,6 +2399,31 @@ mod tests {
             if pick.is_none() {
                 assert_eq!(opt.text(None), "default (off)");
             }
+        }
+    }
+
+    #[test]
+    fn external_ultrawide_native_policy() {
+        assert!(!super::use_vi_plugin(None, false));
+        assert!(super::use_vi_plugin(None, true));
+        assert!(super::use_vi_plugin(Some("auto"), true));
+        assert!(!super::use_vi_plugin(Some("0"), true));
+        assert!(super::use_vi_plugin(Some("1"), false));
+        assert!(!super::use_vi_plugin(Some("bad"), true));
+        assert!(!super::use_vi_plugin(Some("auto"), false));
+        assert!(!super::use_vi_plugin(Some("off"), true));
+    }
+
+    #[test]
+    fn external_ultrawide_only_suppresses_the_size_override() {
+        for key in ["resolution", "tree_tessellation_enabled"] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            let opt = Opt {
+                def, wanted: None, running: None, launch_value: Some(2.0),
+                queued: None, title: None, env: Some(("test".into(), 1.0)),
+            };
+            assert_eq!(opt.written_for_output(|| false), Some(1.0));
+            assert_eq!(opt.written_for_output(|| true), (key != "resolution").then_some(1.0));
         }
     }
 
