@@ -12,7 +12,6 @@
 //! This mirrors the proven present-stage NR path (Vodka / my custom build) instead of
 //! feeding the pre-tonemap scene-linear FidelityFX output.
 
-use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -37,6 +36,7 @@ const RING: usize = 4;
 const CONSTANT_WORDS: u32 = (size_of::<Constants>() / 4) as u32;
 
 static OFF: AtomicBool = AtomicBool::new(false);
+static DIRECT_FRESH: AtomicBool = AtomicBool::new(false);
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static NEXT_VIEW: AtomicU64 = AtomicU64::new(0);
 static LAST_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -421,6 +421,9 @@ pub(crate) fn present(
     // must break temporal history even when the next guides are valid.
     let inputs = crate::dlssfg::peek_for_nr(LAST_SERIAL.load(Relaxed))?;
     let tuning = crate::nr::present_tuning()?;
+    if crate::nr::direct_blocked(host) {
+        return None;
+    }
     // SAFETY: live resource.
     let desc = unsafe { shown.texture.GetDesc() };
     let kind = picture(desc.Format, crate::hdr::hdr_active())?;
@@ -445,10 +448,7 @@ pub(crate) fn present(
         f.feature.output != size || f.style != tuning.style || f.preset != tuning.preset
     });
     if remake {
-        let made = {
-            let _held = crate::dlss::lock();
-            crate::nr::make_present_feature(ngx, list.list.as_raw(), size)
-        };
+        let made = crate::nr::make_present_feature(ngx, host, list.list.as_raw(), size);
         let Some(made) = made else {
             OFF.store(true, Relaxed);
             return None;
@@ -457,11 +457,16 @@ pub(crate) fn present(
         if let Some(old) = feat_guard.replace(slot) {
             crate::host::retire(old.feature);
         }
+        // openNR records creation on this list: evaluate from the next
+        // present, after it has been submitted.
+        if feat_guard.as_ref().is_some_and(|f| f.feature.direct()) {
+            DIRECT_FRESH.store(true, Relaxed);
+            return None;
+        }
     }
     let slot = feat_guard.as_ref()?;
     let map = Map { params: slot.feature.params as *mut Params, layout: ngx.layout };
-    let handle = slot.feature.handle as *const c_void;
-    let first = EVALUATED.load(Relaxed) == 0 || remake;
+    let first = EVALUATED.load(Relaxed) == 0 || remake || DIRECT_FRESH.swap(false, Relaxed);
     let mut tuning_changed = false;
     {
         let mut last = LAST_TUNING.lock().unwrap_or_else(|e| e.into_inner());
@@ -511,7 +516,7 @@ pub(crate) fn present(
         map.set_resource(c"DLSSNR.Color", proxy.as_raw());
         map.set_resource(c"DLSSNR.Output", model.as_raw());
         // SAFETY: open list, live feature and map under NGX lock.
-        list.foreign(|| unsafe { (ngx.evaluate)(list.list.as_raw(), handle, map.params, std::ptr::null()) })
+        list.foreign(|| unsafe { slot.feature.evaluate(ngx, list.list.as_raw()) })
     };
     record_textures(&list.list, &[model_common, model_read, resolved_uav]);
     if succeeded(result) {

@@ -1,6 +1,8 @@
 //! Experimental DLSS 5 neural rendering over DLSS's upscaled picture, off unless `LARP_DLSS_NR` opts in.
 //! A missing `nvngx_dlssnr.dll`, an unsupported GPU or an old driver turns it off for the run with a warning.
 
+mod open_nr;
+
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -262,10 +264,52 @@ fn give_up(why: String) {
 static FEATURE: AtomicU32 = AtomicU32::new(0);
 static RUNS: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+enum Backend {
+    Signed,
+    Direct(&'static open_nr::Session),
+}
+
 pub(crate) struct Feature {
     pub(crate) handle: usize,
     pub(crate) params: usize,
     pub(crate) output: [u32; 2],
+    backend: Backend,
+}
+
+impl Feature {
+    /// Direct features are not evaluated on the list that creates them.
+    pub(crate) fn direct(&self) -> bool {
+        matches!(self.backend, Backend::Direct(_))
+    }
+
+    /// # Safety
+    /// An open list of ours and a live parameter map, under the NGX lock.
+    pub(crate) unsafe fn evaluate(&self, ngx: &Ngx, list: *mut c_void) -> u32 {
+        let handle = self.handle as *const c_void;
+        let params = self.params as *const Params;
+        // SAFETY: the caller's.
+        unsafe {
+            match self.backend {
+                Backend::Signed => (ngx.evaluate)(list, handle, params, std::ptr::null()),
+                Backend::Direct(session) => session.evaluate(list, handle, params),
+            }
+        }
+    }
+}
+
+/// Whether the openNR route must sit this frame out (frame generation
+/// state, driver). Skipping does not turn NR off for the run.
+pub(crate) fn direct_blocked(host: &crate::host::Host) -> bool {
+    if !open_nr::requested() {
+        return false;
+    }
+    let Err(why) = open_nr::guard(host) else { return false };
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!("DLSS 5 neural rendering: paused: {why}");
+    }
+    true
 }
 
 // SAFETY: handle and params are NGX's, only used under `crate::dlss::lock`.
@@ -277,7 +321,10 @@ impl Drop for Feature {
         let _held = crate::dlss::lock();
         // SAFETY: handle and params came from NGX and no in-flight list references them.
         unsafe {
-            (ngx.release)(self.handle as *mut c_void);
+            match self.backend {
+                Backend::Signed => (ngx.release)(self.handle as *mut c_void),
+                Backend::Direct(session) => session.release(self.handle as *mut c_void),
+            };
             (ngx.destroy)(self.params as *mut Params);
         }
     }
@@ -381,23 +428,52 @@ pub(crate) fn present_tuning() -> Option<PresentTuning> {
 
 /// Creates the NGX feature for the present-stage path using the same capability
 /// checks and parameter map as the upscaler path.
-pub(crate) fn make_present_feature(ngx: &Ngx, raw: *mut c_void, output: [u32; 2]) -> Option<Feature> {
+/// Takes the NGX lock itself: the caller must not hold it.
+pub(crate) fn make_present_feature(ngx: &Ngx, host: &crate::host::Host, raw: *mut c_void, output: [u32; 2]) -> Option<Feature> {
     let s = settings()?;
-    make(ngx, s, raw, output)
+    make(ngx, s, host, raw, output)
 }
 
-fn make(ngx: &Ngx, s: &Settings, list: *mut c_void, output: [u32; 2]) -> Option<Feature> {
-    let caps = query_capabilities(ngx);
-    if let Some(reason) = capability_block_reason(caps, s.feature.is_some()) {
-        give_up(reason);
-        return None;
-    }
-    let tries = feature_candidates(FEATURE.load(Relaxed), s.feature, caps.latewarp_available);
+fn make(ngx: &Ngx, s: &Settings, host: &crate::host::Host, list: *mut c_void, output: [u32; 2]) -> Option<Feature> {
+    let caps = {
+        let _held = crate::dlss::lock();
+        query_capabilities(ngx)
+    };
+    let backend = if let Some(reason) = capability_block_reason(caps, s.feature.is_some()) {
+        if !open_nr::eligible(s, caps) {
+            give_up(reason);
+            return None;
+        }
+        // Session initialization takes its own NGX lock.
+        match open_nr::session(ngx, host) {
+            Ok(_) if open_nr::probe_only() => {
+                give_up("openNR initialization probe succeeded; feature creation skipped".into());
+                return None;
+            }
+            Ok(session) => Backend::Direct(session),
+            Err(why) => {
+                give_up(format!("openNR: {why}"));
+                return None;
+            }
+        }
+    } else {
+        Backend::Signed
+    };
+    let direct = matches!(backend, Backend::Direct(_));
+    let tries = if direct {
+        vec![18]
+    } else {
+        feature_candidates(FEATURE.load(Relaxed), s.feature, caps.latewarp_available)
+    };
+    let _held = crate::dlss::lock();
     let mut last = 0;
     for feature in tries {
         let mut params = std::ptr::null_mut();
         // SAFETY: NGX parameter map allocation under NGX lock.
-        let result = unsafe { (ngx.allocate)(&mut params) };
+        // The core owns every parameter map, including direct NR's.
+        let result = unsafe {
+            if direct { (ngx.capability)(&mut params) } else { (ngx.allocate)(&mut params) }
+        };
         if !succeeded(result) || params.is_null() {
             give_up(format!("NGX parameter map allocation failed ({})", result_text(result)));
             return None;
@@ -440,7 +516,12 @@ fn make(ngx: &Ngx, s: &Settings, list: *mut c_void, output: [u32; 2]) -> Option<
         map.set_i32(c"FreeMemOnReleaseFeature", 1);
         let mut handle = std::ptr::null_mut();
         // SAFETY: open host list, valid parameter map, and out pointer under NGX lock.
-        let result = unsafe { (ngx.create)(list, feature as i32, params, &mut handle) };
+        let result = unsafe {
+            match backend {
+                Backend::Signed => (ngx.create)(list, feature as i32, params, &mut handle),
+                Backend::Direct(session) => session.create(list, params, &mut handle),
+            }
+        };
         if succeeded(result) && !handle.is_null() {
             if FEATURE.swap(feature, Relaxed) != feature {
                 tracing::info!(
@@ -449,7 +530,7 @@ fn make(ngx: &Ngx, s: &Settings, list: *mut c_void, output: [u32; 2]) -> Option<
                     "DLSS 5 neural rendering: feature created"
                 );
             }
-            return Some(Feature { handle: handle as usize, params: params as usize, output });
+            return Some(Feature { handle: handle as usize, params: params as usize, output, backend });
         }
         last = result;
         // SAFETY: parameter map from `allocate`.
@@ -560,10 +641,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
     let feature = if let Some(f) = cached {
         f
     } else {
-        let made = {
-            let _held = crate::dlss::lock();
-            list.foreign(|| make(ngx, s, raw, size))
-        };
+        let made = list.foreign(|| make(ngx, s, host, raw, size));
         state.after_foreign(list);
         let Some(made) = made else { return };
         let made = Arc::new(made);
@@ -635,9 +713,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
         map.set_i32(c"DLSSNR.Style", (live(4, s.model as f32).round() as i32).clamp(0, 2));
         map.set_i32(c"DLSSNR.UseAutoMask", i32::from(auto_mask));
         // SAFETY: open host list, live feature, and parameter map under NGX lock.
-        list.foreign(|| unsafe {
-            (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null())
-        })
+        list.foreign(|| unsafe { feature.evaluate(ngx, raw) })
     };
     crate::barriers::record_textures(l, &[read_back]);
     list.keep(&copy);
@@ -884,7 +960,7 @@ mod tests {
 
     #[test]
     fn clear_releases_cached_feature_cleanly() {
-        let dummy = Arc::new(Feature { handle: 0, params: 0, output: [1920, 1080] });
+        let dummy = Arc::new(Feature { handle: 0, params: 0, output: [1920, 1080], backend: Backend::Signed });
         *MADE.lock().unwrap_or_else(|e| e.into_inner()) = Some(dummy);
         assert!(MADE.lock().unwrap_or_else(|e| e.into_inner()).is_some());
         clear();
