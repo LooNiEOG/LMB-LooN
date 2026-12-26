@@ -5,17 +5,33 @@ mod open_nr;
 
 mod present;
 
-static PRESENT_ROUTE: OnceLock<bool> = OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentRoute {
+    Upscale,
+    Direct,
+    Signed,
+}
+
+static PRESENT_ROUTE: OnceLock<PresentRoute> = OnceLock::new();
+
+fn native_blackwell_present(arch: crate::mfg::Arch, wine: bool, feature: Option<u32>) -> bool {
+    !wine && arch == crate::mfg::Arch::Blackwell && matches!(feature, None | Some(18))
+}
 
 // Choose once on the first DLSS dispatch, before collecting FG inputs.
-// Native NGX capability takes priority. Presentation is Ada FP16 only.
+// Blackwell uses the signed NGX presentation route; Ada's existing direct
+// route and all other routes retain their previous selection rules.
 pub(crate) fn choose_route(ngx: &Ngx) {
     let Some(s) = settings() else { return };
     PRESENT_ROUTE.get_or_init(|| {
+        if native_blackwell_present(crate::mfg::arch(), crate::host::on_wine(), s.feature) {
+            tracing::info!("LMB_NATIVE_NR selected signed Blackwell presentation route");
+            return PresentRoute::Signed;
+        }
         if s.build != "fp16" || s.feature.is_some() || crate::host::on_wine()
             || crate::mfg::arch() != crate::mfg::Arch::Ada
         {
-            return false;
+            return PresentRoute::Upscale;
         }
         let caps = {
             let _held = crate::dlss::lock();
@@ -23,12 +39,16 @@ pub(crate) fn choose_route(ngx: &Ngx) {
         };
         let direct = open_nr::eligible(s, caps);
         tracing::info!(direct, "LMB_NATIVE_NR selected presentation route");
-        direct
+        if direct { PresentRoute::Direct } else { PresentRoute::Upscale }
     });
 }
 
 fn present_selected() -> bool {
-    PRESENT_ROUTE.get().copied().unwrap_or(false)
+    matches!(PRESENT_ROUTE.get(), Some(PresentRoute::Direct | PresentRoute::Signed))
+}
+
+fn signed_present_selected() -> bool {
+    PRESENT_ROUTE.get() == Some(&PresentRoute::Signed)
 }
 
 pub(crate) fn present_wanted() -> bool {
@@ -845,6 +865,18 @@ mod tests {
             output.status,
             String::from_utf8_lossy(&output.stderr),
         );
+    }
+
+    #[test]
+    fn signed_presentation_is_native_blackwell_feature_18_only() {
+        use crate::mfg::Arch;
+        assert!(native_blackwell_present(Arch::Blackwell, false, None));
+        assert!(native_blackwell_present(Arch::Blackwell, false, Some(18)));
+        assert!(!native_blackwell_present(Arch::Blackwell, true, None));
+        assert!(!native_blackwell_present(Arch::Blackwell, false, Some(15)));
+        for arch in [Arch::Ada, Arch::AmpereTuring, Arch::Other] {
+            assert!(!native_blackwell_present(arch, false, None));
+        }
     }
 
     #[test]

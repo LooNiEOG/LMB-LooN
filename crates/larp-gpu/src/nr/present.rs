@@ -1,7 +1,7 @@
-//! Opt-in openNR presentation experiment. The display proxy and resolve are
+//! Present-stage neural rendering. The display proxy and resolve are
 //! adapted from the user-supplied Vodka 0.8.1 NR implementation.
 //! No title shader, RR, MFG, HDR configuration or HUD placement is changed.
-//! The previous direct-runtime guards and pinned local DLL remain mandatory.
+//! Blackwell uses signed NGX; the direct runtime retains its existing guards.
 
 use super::{Backend, Feature, Settings, give_up, query_capabilities, tune};
 use crate::dlss::{Map, Ngx, Params, result_text, succeeded};
@@ -694,7 +694,68 @@ fn scene_white() -> f32 {
     })
 }
 
+// The signed route is independently negotiated by the official NGX runtime.
+// Never try the direct runtime or unspecified feature IDs on this route.
+fn signed_nr_available(caps: super::Capabilities) -> bool {
+    caps.available == Some(1)
+        && !caps.needs_newer_driver.is_some_and(|v| v != 0)
+        && caps.init_result != Some(0xBAD0_000Cu32 as i32)
+}
+
+fn create_signed_feature(state: &mut State, host: &Host, ngx: &Ngx, settings: &Settings, finished: u64) {
+    let params = {
+        let _held = crate::dlss::lock();
+        let caps = query_capabilities(ngx);
+        if !signed_nr_available(caps) {
+            give_up("NR presentation: signed Blackwell NGX did not confirm Feature 18 support".into());
+            return;
+        }
+        let mut params = std::ptr::null_mut();
+        let result = unsafe { (ngx.allocate)(&mut params) };
+        if !succeeded(result) || params.is_null() {
+            give_up(format!("NR presentation signed parameter allocation failed ({})", result_text(result)));
+            return;
+        }
+        let map = Map { params, layout: ngx.layout };
+        let work = state.made.work;
+        map.set_u32(c"Width", work[0]);
+        map.set_u32(c"Height", work[1]);
+        configure_creation(&map, work, settings);
+        map.set_i32(c"FreeMemOnReleaseFeature", 1);
+        params
+    };
+    let mut result = 0;
+    let mut handle = std::ptr::null_mut();
+    let ran = state.run(host, finished, |list| {
+        let _held = crate::dlss::lock();
+        result = unsafe { (ngx.create)(list.as_raw(), 18, params, &mut handle) };
+    });
+    // Keep resources even if a partially submitted list could not be fenced.
+    state.feature = Some(Arc::new(Feature {
+        handle: handle as usize,
+        params: params as usize,
+        output: state.made.work,
+        backend: Backend::Signed,
+        submitted: AtomicBool::new(ran),
+        fresh: AtomicBool::new(true),
+    }));
+    state.gap = true;
+    if !ran || !succeeded(result) || handle.is_null() {
+        give_up(format!("NR presentation signed feature creation failed ({})", result_text(result)));
+        return;
+    }
+    super::FEATURE.store(18, Relaxed);
+    tracing::info!(
+        picture = ?state.made.size, model = ?state.made.work, hdr10 = state.made.picture.hdr,
+        "NR presentation: signed Blackwell Feature 18 created on private graphics list"
+    );
+}
+
 fn create_feature(state: &mut State, host: &Host, ngx: &Ngx, settings: &Settings, finished: u64) {
+    if super::signed_present_selected() {
+        create_signed_feature(state, host, ngx, settings, finished);
+        return;
+    }
     let caps = {
         let _held = crate::dlss::lock();
         query_capabilities(ngx)
@@ -772,9 +833,11 @@ pub(crate) fn picture_for_present(
     if !super::present_wanted() || !crate::dlss::on() {
         return None;
     }
-    if let Err(why) = super::open_nr::guard(host) {
-        give_up(format!("NR presentation: {why}"));
-        return None;
+    if !super::signed_present_selected() {
+        if let Err(why) = super::open_nr::guard(host) {
+            give_up(format!("NR presentation: {why}"));
+            return None;
+        }
     }
     let settings = super::settings()?;
     let ngx = crate::dlss::ngx()?;
@@ -901,7 +964,9 @@ pub(crate) fn picture_for_present(
                 Backend::Direct(session) => unsafe {
                     session.evaluate(list.as_raw(), feature.handle as *const c_void, map.params)
                 },
-                Backend::Signed => unreachable!("presentation experiment is direct only"),
+                Backend::Signed => unsafe {
+                    (ngx.evaluate)(list.as_raw(), feature.handle as *const c_void, map.params, std::ptr::null())
+                },
             }
         };
         result = Some(code);
@@ -955,6 +1020,17 @@ pub(crate) fn picture_for_present(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_presentation_requires_native_feature_support() {
+        use super::super::Capabilities;
+        let supported = Capabilities { available: Some(1), needs_newer_driver: Some(0), init_result: Some(1), latewarp_available: false };
+        assert!(signed_nr_available(supported));
+        assert!(!signed_nr_available(Capabilities { available: Some(0), ..supported }));
+        assert!(!signed_nr_available(Capabilities { available: None, ..supported }));
+        assert!(!signed_nr_available(Capabilities { needs_newer_driver: Some(1), ..supported }));
+        assert!(!signed_nr_available(Capabilities { init_result: Some(0xBAD0_000Cu32 as i32), ..supported }));
+    }
 
     #[test]
     fn native_scale_defaults_to_the_tested_model_size() {
