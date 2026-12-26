@@ -97,6 +97,8 @@ fn common_help(source: SearchHit) -> Option<&'static str> {
     };
     use SettingId::*;
     Some(match def.id {
+        UltimateEdition => "Enable your Ultimate Edition content in the offline runtime on next launch.",
+        ViceCityPack => "Enable your Vice City Pack content in the offline runtime on next launch.",
         GraphicsPreset => {
             "Choose a balance between picture quality and speed, then adjust individual settings below."
         }
@@ -315,6 +317,9 @@ impl Row {
         let (section, key) = self.location();
         cfg.edit_document(|doc| {
             let value = match self.source {
+                SearchHit::Setting(def) if matches!(def.id, SettingId::UltimateEdition | SettingId::ViceCityPack) => {
+                    LmbValue::Bool(parse_tolerant_bool(raw).unwrap_or_default())
+                }
                 SearchHit::RawBlock(_) if raw == "default" => {
                     doc.remove(section, key);
                     return;
@@ -407,6 +412,27 @@ impl Row {
                 .collect::<Vec<_>>()
                 .join(" "),
         }
+    }
+}
+
+#[test]
+fn loon_pack_switches_round_trip_independently() {
+    let get = |name| ROWS.iter().find(|row| row.key == name).unwrap();
+    let a = get("ultimate_edition");
+    let b = get("vice_city_pack");
+    let mut cfg = LmbConfig::default();
+    assert_eq!(a.value(&cfg.document()), "off");
+    assert_eq!(b.value(&cfg.document()), "off");
+    for (first, second) in [("on","off"), ("on","on"), ("off","on"), ("off","off")] {
+        a.set(&mut cfg, first);
+        b.set(&mut cfg, second);
+        let temp = tempfile::tempdir().unwrap();
+        crate::store::save_lmb(temp.path(), &cfg, "LooN pack preferences").unwrap();
+        cfg = crate::store::load_lmb(temp.path()).unwrap();
+        assert_eq!(a.value(&cfg.document()), first);
+        assert_eq!(b.value(&cfg.document()), second);
+        assert_eq!(a.section, Section::PreLaunch);
+        assert_eq!(b.section, Section::PreLaunch);
     }
 }
 

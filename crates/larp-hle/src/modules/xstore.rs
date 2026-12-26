@@ -1,5 +1,5 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
+//! local and active. Two offline add-on selections default to off. Anything that
 //! needs the store service (catalog, consumables, purchase and update
 //! pages, collection ids, update checks) fails with the documented store
 //! network error.
@@ -151,6 +151,35 @@ fn first_ask(store_id: &str) -> bool {
         .is_ok_and(|mut asked| asked.insert(store_id.to_owned()))
 }
 
+// Offline compatibility with the two LooN 0.8.1 pack options only.
+// Read the active title profile once. Imported legacy overrides stay retired.
+#[derive(Clone, Copy, Default)]
+struct PackChoices {
+    ultimate: bool,
+    vice_city: bool,
+}
+
+impl PackChoices {
+    fn from_doc(doc: &crate::settings::lmb_config::LmbDocument) -> Self {
+        let enabled = |key| doc.get_bool("loon_packs", key).unwrap_or(false);
+        Self { ultimate: enabled("ultimate_edition"), vice_city: enabled("vice_city_pack") }
+    }
+
+    fn current() -> Self {
+        use crate::settings::lmb_config::{active_path, LmbDocument};
+        static CHOICES: std::sync::OnceLock<PackChoices> = std::sync::OnceLock::new();
+        let Some(path) = active_path() else { return Self::default() };
+        *CHOICES.get_or_init(|| {
+            LmbDocument::load_file(&path).map(|doc| Self::from_doc(&doc)).unwrap_or_default()
+        })
+    }
+
+    fn selected(self, id: &str) -> bool {
+        (self.ultimate && id.eq_ignore_ascii_case("9PN4LLBR8RCH"))
+            || (self.vice_city && id.eq_ignore_ascii_case("9PLVSSH8849X"))
+    }
+}
+
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
@@ -158,10 +187,11 @@ extern "system" fn license_for_durables_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let store_id = text(store_id).unwrap_or_default();
+    let selected = PackChoices::current().selected(&store_id);
     if first_ask(&store_id) {
-        tracing::info!(store_id, "store: durable licence asked, not owned");
+        tracing::info!(store_id, selected, "store: offline add-on selection");
     }
-    license_for(false, block)
+    license_for(selected, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -446,7 +476,24 @@ mod tests {
     }
 
     #[test]
-    fn durable_licences_are_never_valid() {
+    fn loon_offline_pack_choices_are_independent() {
+        use crate::settings::lmb_config::LmbDocument;
+        for a in [false, true] {
+            for b in [false, true] {
+                let doc = LmbDocument::from_file_text(&format!("[loon_packs]\nultimate_edition = {a}\nvice_city_pack = {b}\n"));
+                let choices = PackChoices::from_doc(&doc);
+                assert_eq!(choices.selected("9PN4LLBR8RCH"), a);
+                assert_eq!(choices.selected("9plvssh8849x"), b);
+                assert!(["", "*", "9PN4LLBR8RCH1", "OTHER"].iter().all(|id| !choices.selected(id)));
+            }
+        }
+        let legacy = LmbDocument::parse("[addons]\nultimate_edition=true\nvice_city_pack=true\n");
+        let choices = PackChoices::from_doc(&legacy);
+        assert!(!choices.ultimate && !choices.vice_city);
+    }
+
+    #[test]
+    fn unrelated_durable_licences_are_never_valid() {
         assert!(licence_valid(|block| license_for(true, block)));
         for id in ["9ZZTESTADDON", "9zztestaddon", "*", ",", ""] {
             let store_id = std::ffi::CString::new(id).unwrap();

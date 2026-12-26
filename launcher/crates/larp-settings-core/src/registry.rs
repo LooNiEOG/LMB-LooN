@@ -313,6 +313,8 @@ registry! {
         LegacyAudioClamp, "audio", "legacy_audio_clamp", "Legacy Audio Clamp", Restart, UserPersonal, Kind::Bool, "off", Engine("LARP_AUDIO_RING_8");
     }
     PreLaunch / Standard / LauncherOnly {
+        UltimateEdition, "loon_packs", "ultimate_edition", "Ultimate Edition", Restart, UserPersonal, Kind::Bool, "off", Backend::LauncherOnly;
+        ViceCityPack, "loon_packs", "vice_city_pack", "Vice City Pack", Restart, UserPersonal, Kind::Bool, "off", Backend::LauncherOnly;
         Console, "meta", "console", "Console base profile", Restart, Quality, choices!("series-x", "series-s"), "series-x", Backend::LauncherOnly;
         Monitor, "display", "monitor", "Monitor", Restart, UserPersonal, Kind::Text, "primary", Backend::LauncherOnly;
         Movies, "graphics", "movies", "Startup movies", Restart, UserPersonal, choices!("off", "all"), "off", Backend::LauncherOnly;

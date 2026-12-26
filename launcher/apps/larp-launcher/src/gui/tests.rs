@@ -4945,7 +4945,11 @@ fn common_defaults_and_search_reach_every_advanced_setting() -> Result<()> {
             }
         }
     }
-    assert_eq!(common, 24);
+    assert_eq!(common, 26);
+    a.goto(Page::PreLaunch);
+    for name in ["ultimate_edition", "vice_city_pack"] {
+        assert!(a.items().contains(&Item::Row(key(name))), "{name} missing from Launch");
+    }
     assert!(
         ROWS[key("stream_budget")]
             .about
@@ -4970,6 +4974,22 @@ fn common_defaults_and_search_reach_every_advanced_setting() -> Result<()> {
         a.hw.dedicated_mib = mib;
         assert!(a.recommendation_label().starts_with("Recommended preset: "));
     }
+    Ok(())
+}
+
+#[test]
+fn loon_pack_choices_survive_launcher_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = app(dir.path())?;
+    a.goto(Page::PreLaunch);
+    a.set_row(key("ultimate_edition"), "on")?;
+    a.set_row(key("vice_city_pack"), "on")?;
+    a.set_row(key("ultimate_edition"), "off")?;
+    a.flush()?;
+    drop(a);
+    let cfg = crate::store::load_lmb(dir.path())?;
+    assert_eq!(ROWS[key("ultimate_edition")].value(&cfg.document()), "off");
+    assert_eq!(ROWS[key("vice_city_pack")].value(&cfg.document()), "on");
     Ok(())
 }
 
