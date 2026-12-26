@@ -514,9 +514,12 @@ pub fn probe_install_dlls_with_overrides(
         has_sm86_fg_dll: sm86_fg_complete(&bin_dir.join("sm86"))
             || sm86_fg_complete(&bin_dir.join("bin").join("sm86")),
         has_xess_fg_dll: resolve_xess_dir(bin_dir, xess_override_dir, &XESS_FG_DLLS).is_some(),
-        has_dlss5_fp8: exists(&["dlssnr", "fp8", "nvngx_dlssnr.dll"]),
+        has_dlss5_fp8: exists(&["dlssnr", "fp8", "nvngx_dlssnr.dll"])
+            || exists(&["bin", "dlssnr", "fp8", "nvngx_dlssnr.dll"]),
         has_dlss5_fp16_or_standard: exists(&["dlssnr", "fp16", "nvngx_dlssnr.dll"])
-            || exists(&["dlssnr", "standard", "nvngx_dlssnr.dll"]),
+            || exists(&["dlssnr", "standard", "nvngx_dlssnr.dll"])
+            || exists(&["bin", "dlssnr", "fp16", "nvngx_dlssnr.dll"])
+            || exists(&["bin", "dlssnr", "standard", "nvngx_dlssnr.dll"]),
         has_external_dlss5_override_dir: nr_override,
     }
 }
@@ -1302,6 +1305,26 @@ mod tests {
             std::fs::remove_file(root.join(path)).unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dlss5_models_are_found_from_the_install_root_and_from_bin() {
+        for (folder, fp8) in [("fp16", false), ("standard", false), ("fp8", true)] {
+            let root = std::env::temp_dir().join(format!("larp-nr-probe-{}-{folder}", std::process::id()));
+            let bin = root.join("bin");
+            let model = bin.join("dlssnr").join(folder);
+            std::fs::create_dir_all(&model).unwrap();
+            let probe = |dir: &std::path::Path| {
+                let found = probe_install_dlls(dir, None, None);
+                (found.has_dlss5_fp8, found.has_dlss5_fp16_or_standard)
+            };
+            let before = [probe(&root), probe(&bin)];
+            std::fs::write(model.join("nvngx_dlssnr.dll"), []).unwrap();
+            let after = [probe(&root), probe(&bin)];
+            std::fs::remove_dir_all(&root).unwrap();
+            assert_eq!(before, [(false, false); 2]);
+            assert_eq!(after, [(fp8, !fp8); 2]);
+        }
     }
 
     #[test]

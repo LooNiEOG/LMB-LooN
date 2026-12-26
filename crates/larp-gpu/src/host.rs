@@ -16318,6 +16318,24 @@ impl Host {
         }
     }
 
+    /// [`Host::run_own`] for a list that reads the title's picture and the
+    /// frame's guides (`crate::nr`): behind every compute flight in the air,
+    /// and ahead of every compute submission from here on.
+    pub(crate) fn run_own_over_picture(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> OwnRun {
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.graphics_send(crate::queues::SEND_LAYER_PASSES, |_| false);
+        // Its wait takes the graphics queue's lock, held around `run_own`.
+        self.join_t4_pending_graphics(crate::t4::CrossJoinReason::SyncOrPresent);
+        let result = self.with_graphics_queue(|| self.run_own(list, fence, value));
+        self.sends_signal(&mut submitted, late());
+        result
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -25984,6 +26002,16 @@ impl Host {
         } else {
             crate::hdr::refresh_metadata_if_needed(&p.swap_chain, display_changed);
         }
+        // Neural rendering's presentation route shows a picture of its own in
+        // the scene's place; the scene itself is what is shown without one.
+        let enhanced = (crate::nr::present_wanted() && own == (width, height))
+            .then(|| crate::nr::picture_for_present(self, shown, [own.0, own.1], format))
+            .flatten();
+        let scene = shown;
+        let shown = enhanced.as_deref().unwrap_or(scene);
+        if enhanced.is_some() && !streamline {
+            let _ = crate::hudless::presented(&scene.texture);
+        }
         if streamline || xefg {
             crate::dlssfg::flush_carried(self, &p.swap_chain);
         }
@@ -26021,7 +26049,7 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
-        self.present_plain(p, shown, &over, frame, (whole, shots), (streamline, xefg))
+        self.present_plain(p, shown, &over, frame, (whole, shots), (streamline, xefg), enhanced.as_ref().map(|e| (e, scene)))
     }
 
     #[inline(never)]
@@ -26033,6 +26061,8 @@ impl Host {
         frame: u64,
         (whole, shots): (bool, crate::hdrshot::Reads),
         (streamline, xefg): (bool, bool),
+        // Neural rendering's picture where `shown` is it, with the title's.
+        enhanced: Option<(&std::sync::Arc<crate::resource::HostTexture>, &crate::resource::HostTexture)>,
     ) -> Option<bool> {
         let texture = &shown.texture;
         let (width, height, format) = (p.width, p.height, p.format);
@@ -26088,6 +26118,9 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
+            if let Some((texture, _)) = enhanced {
+                copy.hold(Box::new(texture.clone()));
+            }
             copy.mark_work();
             let list = copy.list();
             // Its card time under its own name; it goes with the
@@ -26136,10 +26169,16 @@ impl Host {
                 }
             }
             let hud = if streamline && whole && over.is_empty() && crate::ui_coverage::supported(format) {
-                crate::hudless::hud_of(texture)
+                // The interface is known by the title's texture, which it was drawn into.
+                crate::hudless::hud_of(enhanced.map_or(texture, |(_, scene)| &scene.texture))
             } else {
                 crate::hudless::Hud::Unknown
             };
+            if streamline && let Some((_, scene)) = enhanced {
+                // Its colour without the interface has no neural rendering, so
+                // it is no match for this picture: taken, and not tagged.
+                let _ = crate::hudless::presented(&scene.texture);
+            }
             let without_interface = !over.is_empty() || matches!(hud, crate::hudless::Hud::Absent);
             let plane_hudless =
                 if streamline && whole && without_interface { crate::hudless::copy_presented(copy, texture) } else { None };

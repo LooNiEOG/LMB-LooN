@@ -1,3 +1,9 @@
+#[path = "aim_selection.rs"]
+mod aim_selection;
+#[path = "mod_view.rs"]
+mod mod_view;
+#[path = "vi_native.rs"]
+mod vi_native;
 #[path = "../baked_v2.rs"]
 mod baked_v2;
 #[path = "list_slices.rs"]
@@ -475,6 +481,16 @@ pub fn run(
         if is_native_ultrawide(res) {
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+            // Before the boot cells and the title's first settings: both take the interface's size from here.
+            if hash.as_str() == vi_native::NATIVE
+                && rva_hash_hex == vi_native::RETAIL
+                && vi_native::wanted(res, series_s, true, std::env::var("LMB_NATIVE_UW").as_deref() != Ok("0"))
+            {
+                match larp_hle::modules::d3d12x::choose_native_wide_hud(res) {
+                    Some((w, h)) => println!("ultrawide     full-width interface {w}x{h} for {}x{}", res.0, res.1),
+                    None => println!("ultrawide     interface stays 16:9 in the middle (hud_placement is not \"screen edges\", or it is turned off)"),
+                }
+            }
         }
     } else if series_s {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
@@ -517,6 +533,21 @@ pub fn run(
         capture_ped: crate::spawn_spot::ped_detour_allowed(&deferred_mods),
     };
     let trace_jobs = v2.initialize(&image, &hal, options, || dlss(&rva_hash_hex, &image))?;
+    // The native build may alias an unknown conversion to the retail layout.
+    // Require the exact tested conversion as well as the matching retail layout.
+    if hash.as_str() == vi_native::NATIVE && rva_hash_hex == vi_native::RETAIL {
+        if let Some(res) = resolved_res.filter(|&res| vi_native::wanted(
+            res, series_s, is_native_ultrawide(res), std::env::var("LMB_NATIVE_UW").as_deref() != Ok("0"),
+        )) {
+            // SAFETY: the exact verified image is mapped, before title threads start.
+            // Keep the baked SGA interface intact and use the native output surface.
+            unsafe { vi_native::install(image.base(), image.info().size_of_image as usize, &rva_hash_hex, res)? };
+        }
+        // SAFETY: same verified mapping and startup phase as above.
+        unsafe { aim_selection::install(&rva_hash_hex, image.base()) };
+    } else {
+        tracing::warn!("Native aiming and ultrawide skipped for an untested conversion");
+    }
     crate::spawn_spot::start_route(image.base());
     crate::hooks::start_empty_wake_gate();
     crate::hooks::start_ready_wake_cap();
@@ -579,6 +610,14 @@ pub fn run(
     start();
     v2.audit()?;
     name_direct_main_thread();
+    let deferred_mods = deferred_mods.with_native_vise();
+    if !deferred_mods.is_empty() {
+        // SAFETY: the mapped image, whose checks are done.
+        match unsafe { mod_view::show_retail_headers(image.base(), image.info()) } {
+            Ok(size) => tracing::info!(size, "mods: the title's headers show its size before the conversion"),
+            Err(error) => tracing::warn!(%error, "mods: the title's headers keep the converted size; mods may not know the game"),
+        }
+    }
     deferred_mods.load();
     std::mem::forget(_title_watchdog);
     #[cfg(windows)]

@@ -405,7 +405,7 @@ static UNTOLD: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const { std::s
 /// [`WHY_UNTOLD`] asked by a send of the layer's, by the send's kind (the
 /// `SEND_` places).
 #[cfg(feature = "diagnostics")]
-static UNTOLD_SENDS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static UNTOLD_SENDS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// The kinds of the layer's sends to the graphics queue that go behind the
 /// compute flights (`crate::host::Host::graphics_send`): the readback
@@ -419,6 +419,8 @@ pub(crate) const SEND_MIP_HANDLES: usize = 2;
 pub(crate) const SEND_OBJECT_TEXTURES: usize = 3;
 pub(crate) const SEND_COPIES: usize = 4;
 pub(crate) const SEND_TILES: usize = 5;
+/// The layer's own passes over the picture before it is presented.
+pub(crate) const SEND_LAYER_PASSES: usize = 6;
 
 pub(crate) const NARROW_SITE_UNTOLD: usize = 0;
 pub(crate) const NARROW_SITE_BRACKETED: usize = 1;
@@ -445,6 +447,7 @@ pub(crate) fn send_edge(kind: usize) -> &'static str {
         SEND_OBJECT_TEXTURES => "send_obj_tex",
         SEND_COPIES => "card_copies",
         SEND_TILES => "send_tile_unmap",
+        SEND_LAYER_PASSES => "send_layer_passes",
         _ => "send_other",
     }
 }

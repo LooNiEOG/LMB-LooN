@@ -1,6 +1,46 @@
 //! Experimental DLSS 5 neural rendering over DLSS's upscaled picture, off unless `LARP_DLSS_NR` opts in.
 //! A missing `nvngx_dlssnr.dll`, an unsupported GPU or an old driver turns it off for the run with a warning.
 
+mod open_nr;
+
+mod present;
+
+static PRESENT_ROUTE: OnceLock<bool> = OnceLock::new();
+
+// Choose once on the first DLSS dispatch, before collecting FG inputs.
+// Native NGX capability takes priority. Presentation is Ada FP16 only.
+pub(crate) fn choose_route(ngx: &Ngx) {
+    let Some(s) = settings() else { return };
+    PRESENT_ROUTE.get_or_init(|| {
+        if s.build != "fp16" || s.feature.is_some() || crate::host::on_wine()
+            || crate::mfg::arch() != crate::mfg::Arch::Ada
+        {
+            return false;
+        }
+        let caps = {
+            let _held = crate::dlss::lock();
+            query_capabilities(ngx)
+        };
+        let direct = open_nr::eligible(s, caps);
+        tracing::info!(direct, "LMB_NATIVE_NR selected presentation route");
+        direct
+    });
+}
+
+fn present_selected() -> bool {
+    PRESENT_ROUTE.get().copied().unwrap_or(false)
+}
+
+pub(crate) fn present_wanted() -> bool {
+    on() && present_selected()
+}
+
+pub(crate) fn upscale_wanted() -> bool {
+    on() && !present_selected()
+}
+
+pub(crate) use present::picture_for_present;
+
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -164,11 +204,13 @@ fn find_dll_dir(
         }
     }
     if let Some(dir) = exe_dir {
-        for build in builds {
-            dirs.push(dir.join("dlssnr").join(build));
+        // A native install runs from its root, with the runtimes under `bin`.
+        for dir in [dir.to_path_buf(), dir.join("bin")] {
+            for build in builds {
+                dirs.push(dir.join("dlssnr").join(build));
+            }
+            dirs.push(dir.join("dlssnr"));
         }
-        dirs.push(dir.join("dlssnr"));
-        dirs.push(dir.join("dlss-nr-compat"));
         if let Some(root) = dir.parent() {
             for build in builds {
                 dirs.push(root.join("dlssnr").join(build));
@@ -259,10 +301,27 @@ fn give_up(why: String) {
 static FEATURE: AtomicU32 = AtomicU32::new(0);
 static RUNS: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+enum Backend {
+    Signed,
+    Direct(&'static open_nr::Session),
+}
+
+impl Backend {
+    fn direct(self) -> bool {
+        matches!(self, Self::Direct(_))
+    }
+}
+
 struct Feature {
     handle: usize,
     params: usize,
     output: [u32; 2],
+    backend: Backend,
+    // Direct feature creation is recorded on a graphics list. Do not
+    // evaluate until that list has been submitted to the graphics queue.
+    submitted: AtomicBool,
+    fresh: AtomicBool,
 }
 
 impl Drop for Feature {
@@ -271,8 +330,15 @@ impl Drop for Feature {
         let _held = crate::dlss::lock();
         // SAFETY: handle and params came from NGX and no in-flight list references them.
         unsafe {
-            (ngx.release)(self.handle as *mut c_void);
-            (ngx.destroy)(self.params as *mut Params);
+            if self.handle != 0 {
+                match self.backend {
+                    Backend::Signed => (ngx.release)(self.handle as *mut c_void),
+                    Backend::Direct(session) => session.release(self.handle as *mut c_void),
+                };
+            }
+            if self.params != 0 {
+                (ngx.destroy)(self.params as *mut Params);
+            }
         }
     }
 }
@@ -347,34 +413,90 @@ fn capability_block_reason(caps: Capabilities, explicit_feature: bool) -> Option
     None
 }
 
-fn make(ngx: &Ngx, s: &Settings, list: *mut c_void, output: [u32; 2]) -> Option<Feature> {
-    let caps = query_capabilities(ngx);
-    if let Some(reason) = capability_block_reason(caps, s.feature.is_some()) {
-        give_up(reason);
-        return None;
-    }
-    let tries = feature_candidates(FEATURE.load(Relaxed), s.feature, caps.latewarp_available);
+fn make(ngx: &Ngx, s: &Settings, host: &crate::host::Host, list: &HostList, output: [u32; 2]) -> Option<Feature> {
+    let caps = {
+        let _held = crate::dlss::lock();
+        query_capabilities(ngx)
+    };
+    let backend = if let Some(reason) = capability_block_reason(caps, s.feature.is_some()) {
+        if !present_selected() || !open_nr::eligible(s, caps) {
+            give_up(reason);
+            return None;
+        }
+        // Session initialization acquires its own NGX lock. No outer lock.
+        match open_nr::session(ngx, host) {
+            Ok(session) => Backend::Direct(session),
+            Err(why) => {
+                give_up(format!("openNR: {why}"));
+                return None;
+            }
+        }
+    } else {
+        Backend::Signed
+    };
+    let tries = if backend.direct() {
+        vec![18]
+    } else {
+        feature_candidates(FEATURE.load(Relaxed), s.feature, caps.latewarp_available)
+    };
     let mut last = 0;
+    let raw = list.list().as_raw();
     for feature in tries {
+        let held = crate::dlss::lock();
         let mut params = std::ptr::null_mut();
-        // SAFETY: NGX parameter map allocation under NGX lock.
-        let result = unsafe { (ngx.allocate)(&mut params) };
+        // SAFETY: the core owns every parameter map, including direct NR's.
+        let result = unsafe {
+            if backend.direct() { (ngx.capability)(&mut params) } else { (ngx.allocate)(&mut params) }
+        };
         if !succeeded(result) || params.is_null() {
             give_up(format!("NGX parameter map allocation failed ({})", result_text(result)));
             return None;
         }
         let map = Map { params, layout: ngx.layout };
+        if backend.direct() && (
+            map.get_i32(c"DLSSNR.NeedsUpdatedDriver") != Some(0)
+            || map.get_i32(c"DLSSNR.FeatureInitResult") == Some(0xBAD0_000Cu32 as i32)
+        ) {
+            // SAFETY: no feature was created from this map yet.
+            unsafe { (ngx.destroy)(params) };
+            give_up("openNR feature map no longer confirms a current driver".into());
+            return None;
+        }
         map.set_u32(c"CreationNodeMask", 1);
         map.set_u32(c"VisibilityNodeMask", 1);
         map.set_u32(c"Width", output[0]);
         map.set_u32(c"Height", output[1]);
         map.set_u32(c"DLSSNR.Width", output[0]);
         map.set_u32(c"DLSSNR.Height", output[1]);
-        map.set_i32(c"DLSSNR.Hint.Render.Preset", s.preset as i32);
+        if backend.direct() {
+            // Same Feature 18 creation keys and unsigned overloads as the
+            // upstream direct runtime. All optional UI inputs are absent.
+            map.set_u32(c"DLSSNR.Enabled", 1);
+            map.set_u32(c"DLSSNR.Hint.Render.Preset", s.preset);
+            map.set_u32(c"DLSSNR.UICorrection", 1);
+            for name in [c"DLSSNR.ControlMask", c"DLSSNR.UI", c"DLSSNR.UIAlpha", c"DLSSNR.Backbuffer"] {
+                map.set_resource(name, std::ptr::null_mut());
+            }
+            for name in [
+                c"DLSSNR.UISubrectBaseX", c"DLSSNR.UISubrectBaseY", c"DLSSNR.UISubrectWidth", c"DLSSNR.UISubrectHeight",
+                c"DLSSNR.UIAlphaSubrectBaseX", c"DLSSNR.UIAlphaSubrectBaseY", c"DLSSNR.UIAlphaSubrectWidth", c"DLSSNR.UIAlphaSubrectHeight",
+                c"DLSSNR.BackbufferSubrectBaseX", c"DLSSNR.BackbufferSubrectBaseY", c"DLSSNR.BackbufferSubrectWidth", c"DLSSNR.BackbufferSubrectHeight",
+            ] {
+                map.set_u32(name, 0);
+            }
+            tune(&map, s, true);
+        } else {
+            map.set_i32(c"DLSSNR.Hint.Render.Preset", s.preset as i32);
+        }
         map.set_i32(c"FreeMemOnReleaseFeature", 1);
         let mut handle = std::ptr::null_mut();
         // SAFETY: open host list, valid parameter map, and out pointer under NGX lock.
-        let result = unsafe { (ngx.create)(list, feature as i32, params, &mut handle) };
+        let result = list.foreign(|| unsafe {
+            match backend {
+                Backend::Signed => (ngx.create)(raw, feature as i32, params, &mut handle),
+                Backend::Direct(session) => session.create(raw, params, &mut handle),
+            }
+        });
         if succeeded(result) && !handle.is_null() {
             if FEATURE.swap(feature, Relaxed) != feature {
                 tracing::info!(
@@ -383,9 +505,26 @@ fn make(ngx: &Ngx, s: &Settings, list: *mut c_void, output: [u32; 2]) -> Option<
                     "DLSS 5 neural rendering: feature created"
                 );
             }
-            return Some(Feature { handle: handle as usize, params: params as usize, output });
+            return Some(Feature {
+                handle: handle as usize,
+                params: params as usize,
+                output,
+                backend,
+                submitted: AtomicBool::new(!backend.direct()),
+                fresh: AtomicBool::new(backend.direct()),
+            });
         }
         last = result;
+        if backend.direct() {
+            // A failed direct creation may still have recorded work or
+            // returned a handle. Retire its resources with the list.
+            drop(held);
+            list.hold(Box::new(Feature {
+                handle: handle as usize, params: params as usize, output, backend,
+                submitted: AtomicBool::new(false), fresh: AtomicBool::new(false),
+            }));
+            break;
+        }
         // SAFETY: parameter map from `allocate`.
         unsafe { (ngx.destroy)(params) };
     }
@@ -395,6 +534,25 @@ fn make(ngx: &Ngx, s: &Settings, list: *mut c_void, output: [u32; 2]) -> Option<
         s.build
     ));
     None
+}
+
+fn tune(map: &Map, s: &Settings, direct: bool) {
+    let auto_mask = live(5, if s.auto_mask { 1.0 } else { 0.0 }) >= 0.5;
+    map.set_f32(c"DLSSNR.Intensity", live(0, s.intensity).clamp(0.0, 1.0));
+    map.set_f32(c"DLSSNR.LocalStructureStrength", live(1, s.structure).clamp(0.0, 1.0));
+    map.set_f32(c"DLSSNR.LocalToneStrength", live(2, s.tone).clamp(0.0, 1.0));
+    map.set_f32(
+        c"DLSSNR.SkinStructureStrength",
+        if auto_mask { live(3, s.skin).clamp(0.0, 1.0) } else { 0.0 },
+    );
+    let style = (live(4, s.model as f32).round() as i32).clamp(0, 2);
+    if direct {
+        map.set_u32(c"DLSSNR.Style", style as u32);
+        map.set_u32(c"DLSSNR.UseAutoMask", u32::from(auto_mask));
+    } else {
+        map.set_i32(c"DLSSNR.Style", style);
+        map.set_i32(c"DLSSNR.UseAutoMask", i32::from(auto_mask));
+    }
 }
 
 fn copy_for(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
@@ -494,10 +652,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
     let feature = if let Some(f) = cached {
         f
     } else {
-        let made = {
-            let _held = crate::dlss::lock();
-            list.foreign(|| make(ngx, s, raw, size))
-        };
+        let made = make(ngx, s, host, list, size);
         state.after_foreign(list);
         let Some(made) = made else { return };
         let made = Arc::new(made);
@@ -505,8 +660,31 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
         if let Some(old) = old {
             list.hold(Box::new(old));
         }
+        if made.backend.direct() {
+            // Keep the new feature live on the creating list. Later
+            // evaluations may be recorded once that list is submitted and
+            // will execute in graphics queue order.
+            list.hold(Box::new(made.clone()));
+            list.after_signal(move |fence| {
+                if fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX {
+                    made.submitted.store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    give_up("openNR creation was not submitted to the graphics queue".into());
+                }
+            });
+            return;
+        }
         made
     };
+    if feature.backend.direct() {
+        if let Err(why) = open_nr::guard(host) {
+            give_up(format!("openNR: {why}"));
+            return;
+        }
+        if !feature.submitted.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+    }
     let Some(copy) = copy_for(&host.device, &desc) else { return };
     let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: borrowed pointer not released by D3D12_TEXTURE_COPY_LOCATION.
@@ -555,26 +733,30 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
         map.set_f32(c"DLSSNR.MVecScaleY", scale(frame.vectors_scale[1]));
         map.set_f32(c"Jitter.Offset.X", frame.jitter[0]);
         map.set_f32(c"Jitter.Offset.Y", frame.jitter[1]);
-        map.set_i32(c"DLSSNR.Reset", i32::from(frame.reset));
-        map.set_i32(c"DLSSNR.DepthInverted", i32::from(frame.depth_inverted));
-        map.set_i32(c"DLSSNR.Enabled", 1);
-        let auto_mask = live(5, if s.auto_mask { 1.0 } else { 0.0 }) >= 0.5;
-        map.set_f32(c"DLSSNR.Intensity", live(0, s.intensity).clamp(0.0, 1.0));
-        map.set_f32(c"DLSSNR.LocalStructureStrength", live(1, s.structure).clamp(0.0, 1.0));
-        map.set_f32(c"DLSSNR.LocalToneStrength", live(2, s.tone).clamp(0.0, 1.0));
-        map.set_f32(
-            c"DLSSNR.SkinStructureStrength",
-            if auto_mask { live(3, s.skin).clamp(0.0, 1.0) } else { 0.0 },
-        );
-        map.set_i32(c"DLSSNR.Style", (live(4, s.model as f32).round() as i32).clamp(0, 2));
-        map.set_i32(c"DLSSNR.UseAutoMask", i32::from(auto_mask));
+        if feature.backend.direct() {
+            let reset = feature.fresh.swap(false, Relaxed) || frame.reset;
+            map.set_u32(c"DLSSNR.Reset", u32::from(reset));
+            map.set_u32(c"DLSSNR.DepthInverted", u32::from(frame.depth_inverted));
+            map.set_u32(c"DLSSNR.Enabled", 1);
+            map.set_u32(c"DLSSNR.Width", size[0]);
+            map.set_u32(c"DLSSNR.Height", size[1]);
+        } else {
+            map.set_i32(c"DLSSNR.Reset", i32::from(frame.reset));
+            map.set_i32(c"DLSSNR.DepthInverted", i32::from(frame.depth_inverted));
+            map.set_i32(c"DLSSNR.Enabled", 1);
+        }
+        tune(&map, s, feature.backend.direct());
         // SAFETY: open host list, live feature, and parameter map under NGX lock.
         list.foreign(|| unsafe {
-            (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null())
+            match feature.backend {
+                Backend::Signed => (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()),
+                Backend::Direct(session) => session.evaluate(raw, feature.handle as *const c_void, map.params),
+            }
         })
     };
     crate::barriers::record_textures_q(l, &[read_back], list.is_compute());
     list.keep(&copy);
+    let feature_direct = feature.backend.direct();
     list.hold(Box::new(feature));
     state.after_foreign(list);
     if succeeded(result) {
@@ -584,6 +766,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
                 output = format_args!("{}x{}", size[0], size[1]),
                 upscale = format_args!("{}x{}", frame.upscale[0], frame.upscale[1]),
                 render = format_args!("{}x{}", frame.render[0], frame.render[1]),
+                direct = feature_direct,
                 "DLSS 5 neural rendering: first frame evaluated"
             );
         }
@@ -595,6 +778,9 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
 /// Retires any cached DLSS 5 feature and scratch copy once in-flight
 /// submissions finish (called when the last upscaler context is destroyed).
 pub(crate) fn clear() {
+    if present_selected() {
+        present::invalidate();
+    }
     let old = MADE.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(old) = old {
         crate::host::retire(old);
@@ -620,6 +806,17 @@ pub fn status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_native_install_finds_the_model_under_its_bin_folder() {
+        let root = std::env::temp_dir().join(format!("larp-nr-native-{}", std::process::id()));
+        let model = root.join("bin").join("dlssnr").join("fp16");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join(DLL_NAME), []).unwrap();
+        let found = find_dll_dir(None, None, Some(&root), &["fp16", "standard"]);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, Some(model));
+    }
 
     const PROBE_CHILD: &str = "LARP_NR_TEST_PROBE_CHILD";
 
@@ -821,17 +1018,20 @@ mod tests {
         assert_eq!(find_dll_dir(None, None, Some(&root), &["fp16"]), Some(fp16.clone()));
         assert_eq!(find_dll_dir(None, None, Some(&root), &["standard"]), Some(dlss));
 
-        // Root `dlssnr` beside `bin/` and `bin/dlss-nr-compat` fallback are also discovered.
+        // Root `dlssnr` beside `bin/` is discovered, but the separate compatibility
+        // directory must never become a signed NGX search fallback.
         let nested_bin = root.join("nested").join("bin");
         let root_nr = root.join("nested").join("dlssnr");
         std::fs::create_dir_all(&nested_bin).unwrap();
         std::fs::create_dir_all(&root_nr).unwrap();
         std::fs::write(root_nr.join(DLL_NAME), b"stub").unwrap();
-        assert_eq!(find_dll_dir(None, None, Some(&nested_bin), &["standard"]), Some(root_nr));
+        assert_eq!(find_dll_dir(None, None, Some(&nested_bin), &["standard"]), Some(root_nr.clone()));
         let compat = nested_bin.join("dlss-nr-compat");
         std::fs::create_dir_all(&compat).unwrap();
         std::fs::write(compat.join(DLL_NAME), b"stub").unwrap();
-        assert_eq!(find_dll_dir(None, None, Some(&nested_bin), &["standard"]), Some(compat));
+        assert_eq!(find_dll_dir(None, None, Some(&nested_bin), &["standard"]), Some(root_nr.clone()));
+        std::fs::remove_dir_all(root_nr).unwrap();
+        assert_eq!(find_dll_dir(None, None, Some(&nested_bin), &["standard"]), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -847,7 +1047,10 @@ mod tests {
 
     #[test]
     fn clear_releases_cached_feature_cleanly() {
-        let dummy = Arc::new(Feature { handle: 0, params: 0, output: [1920, 1080] });
+        let dummy = Arc::new(Feature {
+            handle: 0, params: 0, output: [1920, 1080], backend: Backend::Signed,
+            submitted: AtomicBool::new(true), fresh: AtomicBool::new(false),
+        });
         *MADE.lock().unwrap_or_else(|e| e.into_inner()) = Some(dummy);
         assert!(MADE.lock().unwrap_or_else(|e| e.into_inner()).is_some());
         clear();

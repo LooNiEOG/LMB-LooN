@@ -31,6 +31,43 @@ pub fn active_virtual_size() -> Option<(u32, u32)> {
     (value != 0).then_some((value as u32, (value >> 32) as u32))
 }
 
+/// The most pixels an interface plane may have: the title's own target heap
+/// holds this much beside its picture (12900x5400 ran out of it).
+const MOST_PIXELS: u64 = 6450 * 2700;
+
+/// The interface plane for a wide output with `screen edges`: the authored
+/// layout at the output's shape. A `scale` that would need more than the
+/// title has room for is left out. None: the interface stays 16:9.
+fn wide_stage(output: (u32, u32), edges: bool, scale: f32) -> Option<(u32, u32)> {
+    let wide = |(w, h): (u32, u32)| h != 0 && u64::from(w) * 9 > u64::from(h) * 16;
+    if !edges || !wide(output) {
+        return None;
+    }
+    [scale, 1.0]
+        .into_iter()
+        .filter_map(|scale| virtual_size(output, true, scale))
+        .find(|&(w, h)| u64::from(w) * u64::from(h) <= MOST_PIXELS)
+}
+
+/// The converted title: lays the whole interface out for `output`, once, before
+/// the title starts. What it chose, for the boot cells ([`native_wide_hud`]).
+pub fn choose_native_wide_hud(output: (u32, u32)) -> Option<(u32, u32)> {
+    let scale = f32::from_bits(SCALE.load(Ordering::Relaxed));
+    let stage = wide_stage(output, selected_edges(), scale)?;
+    enable_auto_virtual_hud();
+    if !virtual_hud() {
+        // LARP_EXPERIMENTAL_VIRTUAL_HUD=0
+        return None;
+    }
+    set_active_virtual_size(stage);
+    Some(stage)
+}
+
+/// The wide interface plane this run has, if any.
+pub fn native_wide_hud() -> Option<(u32, u32)> {
+    virtual_hud().then(active_virtual_size).flatten()
+}
+
 pub fn ask_placement(value: f64) {
     EDGES.store(value == 1.0, Ordering::Relaxed);
 }
@@ -164,7 +201,28 @@ fn viewport_rect(
 
 #[cfg(test)]
 mod tests {
-    use super::{viewport_rect, virtual_hud_explicit, virtual_size};
+    use super::{viewport_rect, virtual_hud_explicit, virtual_size, wide_stage};
+
+    #[test]
+    fn a_wide_output_with_screen_edges_gets_an_interface_of_its_shape() {
+        for (output, stage) in [
+            ((5120, 1440), (7680, 2160)),
+            ((3440, 1440), (5160, 2160)),
+            ((2560, 1080), (5120, 2160)),
+            ((3840, 1600), (5184, 2160)),
+            ((5120, 2160), (5120, 2160)),
+        ] {
+            assert_eq!(wide_stage(output, true, 1.0), Some(stage));
+            assert_eq!(wide_stage(output, false, 1.0), None, "centered stays as it was");
+        }
+        for output in [(3840, 2160), (2560, 1440), (2560, 1600), (1920, 1200), (0, 0), (1920, 0)] {
+            assert_eq!(wide_stage(output, true, 1.0), None, "{output:?}");
+        }
+        assert_eq!(wide_stage((5120, 1440), true, 1.25), Some((6144, 1728)), "larger");
+        // Smaller than the title has room for: the usual size.
+        assert_eq!(wide_stage((5120, 1440), true, 0.5), Some((7680, 2160)));
+        assert_eq!(wide_stage((5120, 1440), true, f32::NAN), Some((7680, 2160)));
+    }
 
     /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.
     #[test]

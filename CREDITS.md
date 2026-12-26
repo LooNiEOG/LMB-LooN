@@ -52,6 +52,38 @@ cargo test --locked --release
 cargo build --locked --release --target x86_64-pc-windows-msvc -p larp-launcher
 ```
 
+## Ultrawide and neural rendering additions
+
+- Ultrawide camera, field of view, canvas and loading art: adapted from [outcome/VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) (`b97f616`), with the 32:9 field of view fix by Selene0623 (`c1e5a4f`). MIT, notice below.
+- openNR model ownership, caller and Direct3D 12 ABI: adapted from `larpcity/larp#3157` (`31cad6e`) by @Git-Uzair and @morphberry.
+- Neural rendering at presentation: adapted from the Vodka 0.8.1 implementation.
+
+No NVIDIA or openNR library is part of this source.
+
+```text
+MIT License
+
+Copyright (c) 2026 PicaroDL
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Third-party notices
 
 See [`LICENSE`](LICENSE) for the `GPL-3.0-or-later` license text and [`packaging/frontier-launcher/THIRD-PARTY.txt`](packaging/frontier-launcher/THIRD-PARTY.txt) for unmodified redistributable runtime libraries, statically linked open-source libraries (`libdeflate` 1.27 under `MIT`, `libopus` 1.5.2 under `BSD-3-Clause`) and `RenoDX` (`MIT`, Carlos Lopez / `clshortfuse` and contributors).

@@ -146,6 +146,20 @@ pub(crate) fn load_xinput() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The VISE entry proxy a native install has in its `bin`, where the launcher
+/// installs it. `larp.exe` is one folder up there, so neither Windows nor
+/// [`load_xinput`] finds it. One beside `larp.exe` is loaded already.
+fn vise_in_bin(exe_dir: &Path) -> Option<PathBuf> {
+    let bin = exe_dir.join("bin");
+    let proxy = bin.join("xinput1_4.dll");
+    if exe_dir.join("xinput1_4.dll").is_file() || !bin.join("vise_core.dll").is_file() {
+        return None;
+    }
+    const STARTS_VISE: &[u8] = b"vise_core_bootstrap";
+    let ours = std::fs::read(&proxy).is_ok_and(|bytes| bytes.windows(STARTS_VISE.len()).any(|w| w == STARTS_VISE));
+    ours.then_some(proxy)
+}
+
 /// Whether an external MFG Unlocker DLL was loaded.
 pub fn winmm_proxy_loaded() -> bool {
     WINMM_PROXY.get().is_some()
@@ -436,6 +450,18 @@ fn load_mfg() -> bool {
             "MFG Unlocker DLL not loaded because Reflex 2 Frame Warp requires the native host-paced presenter"
         );
         return selected_adjacent || (mode == larp_hle::mfg::Mode::Auto && adjacent.is_some());
+    }
+    // Prefer the integrated Ada backend over the optional bundled proxy.
+    // Respect an explicit provider, adjacent WinMM and the user's opt-out.
+    if !explicit_dll && beside_proxy.is_none() && adjacent.is_none()
+        && std::env::var("LMB_NATIVE_MFG").as_deref() != Ok("0")
+        && std::env::current_exe().ok().is_some_and(|exe| exe.parent().is_some_and(|root| {
+            dll.as_ref().is_some_and(|path| path == &root.join("bin/mfg/MFGUnlocker.dll"))
+        }))
+        && larp_hle::mfg::arch() == larp_hle::mfg::Arch::Ada
+    {
+        tracing::info!("Native MFG: integrated Ada backend selected");
+        return false;
     }
     if let Some(arch) = builtin_mfg_arch(has_proxy, explicit_dll, larp_hle::mfg::arch) {
         tracing::info!(
@@ -809,6 +835,29 @@ impl DeferredMods {
                 }
             }
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// With a native install's VISE ([`vise_in_bin`]) ahead of the others,
+    /// which may ask for its ViceHook. It finds the title's image as soon as
+    /// it starts, so it is not loaded before the image is checked and ready.
+    pub(crate) fn with_native_vise(mut self) -> Self {
+        if !mods_disabled()
+            && let Ok(exe) = std::env::current_exe()
+            && let Some(proxy) = exe.parent().and_then(vise_in_bin)
+        {
+            // Windows looks for a mod's ViceHook beside larp.exe, not in bin,
+            // but takes one of that name which is already loaded.
+            let hook = proxy.with_file_name("ViceHook.dll");
+            if hook.is_file() && !exe.with_file_name("ViceHook.dll").is_file() {
+                self.0.insert(0, DeferredMod::Library(hook));
+            }
+            self.0.insert(0, DeferredMod::Library(proxy));
+        }
+        self
     }
 
     /// Load title patching mods after image writes, while preserving the optional host alias.
@@ -1368,6 +1417,23 @@ mod mod_phase_tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(plan.skipped, vec![forwarder]);
         assert_eq!(plan.early, vec![plain]);
+    }
+
+    #[test]
+    fn vise_is_found_in_bin_only_whole_and_not_beside_larp() {
+        let root = std::env::temp_dir().join(format!("larp-native-vise-{}", std::process::id()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let proxy = bin.join("xinput1_4.dll");
+        std::fs::write(&proxy, b"another proxy").unwrap();
+        std::fs::write(bin.join("vise_core.dll"), []).unwrap();
+        let other = vise_in_bin(&root);
+        std::fs::write(&proxy, b"..vise_core_bootstrap..").unwrap();
+        let found = vise_in_bin(&root);
+        std::fs::write(root.join("xinput1_4.dll"), []).unwrap();
+        let beside = vise_in_bin(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!((other, found, beside), (None, Some(proxy), None));
     }
 
     #[test]

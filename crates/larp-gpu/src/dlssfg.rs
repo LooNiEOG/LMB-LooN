@@ -1175,7 +1175,7 @@ fn publish_current<T>(
 }
 
 fn shared_inputs() -> bool {
-    crate::xefg::presents() || framewarp::wanted() || crate::mv_flicker::enabled()
+    crate::xefg::presents() || framewarp::wanted() || crate::mv_flicker::enabled() || crate::nr::present_wanted()
 }
 
 fn keep_inputs(boundary: bool, active: bool, shared: bool, requested: u32) -> bool {
@@ -1202,6 +1202,7 @@ pub(crate) fn invalidate_inputs(boundary: bool) {
     let submitted = held(&SUBMITTED).take();
     held(&SL_EARLIER).take();
     WATCHDOG_RESET_PENDING.store(true, Release);
+    NR_RESET_PENDING.store(true, Release);
     TRIM.store(true, Release);
     drop(pending);
     drop((old, submitted));
@@ -1290,6 +1291,37 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 /// miss: a recovery before that same present cannot reuse pre-miss history.
 static SUBMITTED: Mutex<Option<Option<Inputs>>> = Mutex::new(None);
 static SUBMITTED_GEN: AtomicU64 = AtomicU64::new(0);
+static NR_RESET_PENDING: AtomicBool = AtomicBool::new(true);
+
+/// Non-destructive: FG, Frame Warp and the watchdog still get the original guides.
+pub(crate) struct NrInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) render: [u32; 2],
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    pub(crate) serial: u64,
+    pub(crate) hold: Box<dyn std::any::Any + Send>,
+}
+
+pub(crate) fn peek_for_nr() -> Option<NrInputs> {
+    let submitted = held(&SUBMITTED);
+    let inputs = submitted.as_ref()?.as_ref()?;
+    Some(NrInputs {
+        depth: inputs.copies.depth.clone(),
+        vectors: inputs.copies.vectors.clone(),
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        reset: NR_RESET_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel),
+        depth_inverted: inputs.depth_inverted,
+        serial: SUBMITTED_GEN.load(Acquire),
+        hold: Box::new(inputs.copies.clone()),
+    })
+}
+
 /// Tracks whether any newly submitted frame (or missed upscale / invalidation) carried a reset
 /// since the last watchdog observation, independent of `carry_reset` on `SUBMITTED` (which stays
 /// sticky when FG is off and nobody calls `take_submitted()`).
@@ -1671,6 +1703,9 @@ pub(crate) fn submitted(lists: &[This]) {
             let incoming_reset = inputs.as_ref().map_or(true, |i| i.reset);
             note_watchdog_submitted_reset(incoming_reset);
             let mut submitted = held(&SUBMITTED);
+            if incoming_reset && crate::nr::present_wanted() {
+                NR_RESET_PENDING.store(true, Release);
+            }
             // A dispatch (or miss) no present took: its reset still counts.
             carry_reset(submitted.as_mut(), &mut inputs, |i| &mut i.reset);
             *submitted = Some(inputs);

@@ -266,10 +266,25 @@ impl Hal {
 }
 
 fn cells(series_s: bool, res: Option<(u32, u32)>, threads: usize, pause: bool) -> Result<[u64; 35]> {
+    let hud = larp_hle::settings::legacy_ui_size(larp_hle::modules::d3d12x::native_wide_hud());
+    cells_with_hud(series_s, res, threads, pause, hud)
+}
+
+/// `hud`: the size of the interface plane. All of the image's reads of it, the
+/// settings copy and the pool below take this one value.
+fn cells_with_hud(
+    series_s: bool,
+    res: Option<(u32, u32)>,
+    threads: usize,
+    pause: bool,
+    hud: (u32, u32),
+) -> Result<[u64; 35]> {
     let stock = if series_s { (1920, 1080) } else { (3840, 2160) };
     let output = res.unwrap_or(stock);
     let display = is_native_ultrawide(output);
-    let hud = larp_hle::settings::legacy_ui_size(None);
+    // Past 16:9 the title narrows the interface window to the middle unless told not to.
+    let wide_hud = u64::from(hud.0) * 9 > u64::from(hud.1) * 16;
+    ensure!(!wide_hud || (display && !series_s), "a wide interface needs a native ultrawide output on Series X");
     ensure!(
         (1..=16384).contains(&output.0) && (1..=16384).contains(&output.1),
         "unsupported output size"
@@ -298,8 +313,9 @@ fn cells(series_s: bool, res: Option<(u32, u32)>, threads: usize, pause: bool) -
         if display { 0x3f800000 } else { 0x3f2aaaab },
         pools[0],
         pools[1],
+        // The pool is sized for exactly these surfaces, so its check stays on.
         0,
-        0, // virtual HUD is refused earlier by baked SGA
+        wide_hud as u64,
         // 8..16: alias counts, pieces, bars, audio, weather, pause, compaction.
         h::ALIAS_PAGES as u64,
         h::ALIAS_PAGES as u64,
@@ -1780,6 +1796,17 @@ fn observers(t: &mut Targets, o: &Originals, base: usize, size: usize, trace: bo
             t.before(0x2323392, map::map_center_cursor_before);
         }
     }
+    if larp_hle::modules::d3d12x::native_wide_hud().is_some() {
+        // The map's cursor ring lies in a 16:9 canvas in the middle of the wide interface.
+        let [set, bind] = map::baked_wide_reticle(base);
+        t.before(0x232470f, set);
+        t.before(0x592e7e, bind);
+        if !*map::ON {
+            // (With the mouse on the map its own hook above forgets a cursor that goes.)
+            t.before(0x2322dc0, map::map_unbind_or_dtor_entered);
+        }
+        tracing::info!("ultrawide: map cursor follows the wide interface");
+    }
     mouse::know_title(base);
     let warp = larp_gpu::framewarp::wanted();
     if warp {
@@ -2466,6 +2493,22 @@ mod tests {
                 assert_eq!(cells[0], u64::from(w) | (u64::from(h) << 32), "{output:?}");
             }
         }
+        for (output, hud, pool) in [
+            ((5120, 1440), (7680, 2160), 188u64),
+            ((3440, 1440), (5160, 2160), 128),
+            ((2560, 1080), (5120, 2160), 108),
+            ((3840, 1600), (5184, 2160), 136),
+        ] {
+            let wide = cells_with_hud(false, Some(output), 5, false, hud).unwrap();
+            let centred = cells(false, Some(output), 5, false).unwrap();
+            assert_eq!(wide[0], u64::from(hud.0) | (u64::from(hud.1) << 32), "{output:?}");
+            assert_eq!((wide[5], wide[6], wide[7]), (pool << 20, 0, 1), "{output:?}");
+            assert_eq!((centred[6], centred[7]), (0, 0), "{output:?}");
+            // Nothing else of the image changes with the interface's size.
+            assert_eq!((wide[1..5].to_vec(), &wide[8..]), (centred[1..5].to_vec(), &centred[8..]), "{output:?}");
+            assert!(cells_with_hud(true, Some(output), 5, false, hud).is_err(), "Series S");
+        }
+        assert!(cells_with_hud(false, Some((2560, 1440)), 5, false, (7680, 2160)).is_err());
         for n in [0, 9] {
             assert!(cells(false, None, n, false).is_err());
         }

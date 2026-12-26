@@ -264,6 +264,13 @@ unsafe extern "C" fn ui_bind_float_before(regs: *mut Regs) {
     regs.rcx = MAP_CURSOR_CANVAS[axis].as_ptr() as u64;
 }
 
+/// The same two callbacks for a converted title, whose image has a slot for each:
+/// before the call at [`MAP_SET_CURSOR_X_SITE`] and before the one at [`UI_BIND_FLOAT_SITE`].
+pub fn baked_wide_reticle(base: usize) -> [callhook::Before; 2] {
+    MAP_HANDLER_VTABLE.store((base + MAP_INPUT_HANDLER_VTABLE) as u64, Ordering::Relaxed);
+    [map_set_cursor_x_before, ui_bind_float_before]
+}
+
 unsafe fn install_virtual_hud_reticle(base: usize) -> bool {
     if !larp_gpu::hud_layout::virtual_hud() || larp_core::NATIVE_OUTPUT.get().is_none() {
         return false;

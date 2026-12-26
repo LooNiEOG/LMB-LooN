@@ -502,6 +502,13 @@ pub(crate) fn record(
             let source = [source.Width, u64::from(source.Height)];
             bar_u_scale = interface_u_scale(size, source);
             vp = interface_viewport(vp, size, source);
+            if crate::hud_layout::native_wide_hud().is_some() {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| {
+                    let part = if bar_u_scale == 0.0 { 1.0 } else { 1.0 / bar_u_scale };
+                    println!("ultrawide     interface plane {}x{} shown over {:.0}% of {}x{}", source[0], source[1], part * 100.0, size[0], size[1]);
+                });
+            }
         }
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);

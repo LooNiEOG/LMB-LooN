@@ -368,11 +368,12 @@ fn nvidia_arch() -> NvidiaArch {
 
 /// The `bin/dlssnr` folder holding the model of `build` (`fp8` or `fp16`).
 pub fn nr_model_dir(exe_dir: &Path, build: &str) -> Option<PathBuf> {
-    let root = exe_dir.join("dlssnr");
+    // A native install runs from its root, with the runtimes under `bin`.
+    let roots = [exe_dir.join("dlssnr"), exe_dir.join("bin").join("dlssnr")];
     let folders: &[&str] = if build == "fp16" { &["fp16", "standard"] } else { &[build] };
-    folders
+    roots
         .iter()
-        .map(|folder| root.join(folder))
+        .flat_map(|root| folders.iter().map(|folder| root.join(folder)))
         .find(|dir| dir.join(NR_DLL).is_file())
 }
 

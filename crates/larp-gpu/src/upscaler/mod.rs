@@ -909,6 +909,9 @@ fn take_path_traced(rendered: u64) -> (Option<PtGuideOverrides>, bool) {
 
 fn dlss(slot: &Slot, guides: Guides, owed: bool, title_list: This, frame: &TitleFrame, at: Moment) -> Option<Evaluated> {
     let config = &slot.config;
+    if let Some(ngx) = ngx::ngx() {
+        crate::nr::choose_route(ngx);
+    }
     let reconstruction = guides.is_some();
     let mut why = guides.as_ref().and_then(|guides| guides.as_ref().err().copied());
     let guides = guides.and_then(Result::ok);
@@ -986,7 +989,7 @@ fn streamlined<'a>(
         None => (None, streamline::Masks::default()),
     };
     crate::cardzones::own(list, control::CARD_UPSCALING);
-    let sharpened = crate::sharpen::prepare(list, found.output.as_raw(), frame.output_size, config.hdr, !crate::nr::on());
+    let sharpened = crate::sharpen::prepare(list, found.output.as_raw(), frame.output_size, config.hdr, !crate::nr::upscale_wanted());
     let done = sharpened.evaluate(list, |target| {
         let target = unsafe { ID3D12Resource::from_raw_borrowed(&target) }?;
         let inputs = inputs_of(config, &found, target, frame, at.simulation);
@@ -1078,7 +1081,7 @@ fn after(
     evaluated: Evaluated,
     sharpened: crate::sharpen::Output,
 ) {
-    if crate::nr::on()
+    if crate::nr::upscale_wanted()
         && let Some(ngx) = ngx::ngx()
     {
         crate::nr::record(

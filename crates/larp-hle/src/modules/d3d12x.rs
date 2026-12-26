@@ -103,6 +103,6 @@ pub(crate) fn module() -> HleModule {
 
 /// Computes the experimental title-side HUD dimensions selected in settings.
 pub use larp_gpu::hud_layout::{
-    enable_auto_virtual_hud, enable_live, selected_edges, selected_virtual_size,
+    choose_native_wide_hud, enable_auto_virtual_hud, enable_live, native_wide_hud, selected_edges, selected_virtual_size,
     set_active_virtual_size, virtual_hud,
 };
